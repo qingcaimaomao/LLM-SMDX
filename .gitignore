@@ -1,0 +1,14 @@
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.gguf
+*.mtmd
+*.safetensors
+*.bin
+*.ppm
+*.png~
+*.bak*
+.DS_Store
+g2work/

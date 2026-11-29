@@ -1,0 +1,158 @@
+<p align="center">
+  <img src="assets/icon.png" width="132" alt="LLM-SMDX">
+</p>
+
+<h1 align="center">LLM-SMDX</h1>
+
+<p align="center">
+  用 C 实现的 GGUF / .mtmd 推理运行时<br>
+  默认使用 CPU<br>
+  OpenGL Vulkan 1.1 OpenGL ES CUDA 为可选后端
+</p>
+
+<p align="center">
+  <img src="assets/icon-mark.png" width="220" alt="LLM-SMDX mark">
+</p>
+
+**当前构建 LLM-SMDX** 中文文档为本文件 English [README-en.md](README-en.md)
+
+## 项目简介
+
+LLM-SMDX 是一个偏工程向的本地推理运行时
+不依赖 Python
+不依赖 PyTorch
+编译后为若干命令行工具
+支持 GGUF 与 .mtmd 容器
+包含 BPE tokenizer
+包含 KV cache
+包含量化权重
+包含 OpenAI 兼容 HTTP 接口
+包含多模态图片输入路径
+支持 Vulkan 1.1 compute shader 后端
+
+当前版本为技术预览版本
+非生产级推理服务
+CPU 路径与容器边界已进行回归测试与 ASan UBSan 检查
+GPU NPU 与恶意输入 fuzz 仍在补充
+
+## 优点
+
+- 轻量
+- 硬盘占用少
+- CPU 版九个可执行文件仅占约 2.3MB 不含模型文件
+- 无 Python 与 PyTorch 运行时依赖
+- 默认使用 CPU 后端
+- 可选 Vulkan 1.1 compute shader 后端
+
+## 获取源码
+
+```sh
+git clone https://github.com/qingcaimaomao/LLM-SMDX.git
+cd LLM-SMDX
+```
+
+## 编译
+
+需要 C 编译器与 sh
+支持 GCC 与 Clang
+构建脚本不会自动安装依赖
+
+```sh
+./build.sh
+```
+
+默认并行编译
+内存受限环境可设置 `JOBS=2`
+多核环境可设置 `JOBS=8`
+启用 GPU 后端
+
+```sh
+./build.sh -gpu
+```
+
+GPU 后端菜单包含
+OpenGL
+Vulkan 1.1
+OpenGL ES
+CUDA
+全部后端
+
+Vulkan 后端使用 Vulkan 1.1 compute shader
+
+## 运行
+
+交互式 CLI
+
+```sh
+./build/llm-smdx-cli -m model.gguf -ctx 2048 -kv f16
+```
+
+单次续写
+
+```sh
+./build/llm-smdx-completion -m model.gguf -p "你好" -n 64
+```
+
+HTTP 服务
+
+```sh
+./build/llm-smdx-http -m model.gguf -port 10250 -ctx 2048 -kv f16
+```
+
+多模态输入
+
+```sh
+./build/llm-smdx-mm model.gguf image.png
+```
+
+## 构建产物
+
+- `build/llm-smdx-cli`
+- `build/llm-smdx-http`
+- `build/llm-smdx-completion`
+- `build/llm-smdx-mtmd`
+- `build/llm-smdx-gguf-mtmd`
+- `build/llm-smdx-weight`
+- `build/llm-smdx-gpu`
+- `build/llm-smdx-npu`
+- `build/llm-smdx-mm`
+- `build/lib/libllm-smdx_gpu_*.so`
+
+所有构建产物使用小写名称
+
+## 实测成绩
+
+测试条件
+- 模型 Qwen2.5-0.5B-Instruct Q4_K_M
+- KV cache f16
+- 上下文 256
+- 生成 64 tokens
+- 温度 0
+
+- OPPO R15 普通版 / Helio P60 / 4 核 / 6GB 内存 / 无 GPU / 8.52 tok/s
+- x86_64 云主机 / Intel Xeon Platinum 8457C / 2 vCPU / 4GB 内存 / 无 GPU / 10.33 tok/s
+
+## 目录结构
+
+- `src` C 源码
+- `shaders` Vulkan compute shader
+- `prebuilt` x86_64 Linux 预编译 GPU 库
+- `build.sh` 编译脚本
+
+## 安全说明
+
+`llm-smdx-http` 默认监听 `0.0.0.0`
+无内置鉴权
+仅建议用于本机或可信局域网
+公网部署需置于反向代理与鉴权之后
+
+## 联系方式
+
+- Email 3946205863@qq.com
+- QQ 3946205863
+
+## 许可
+
+项目许可协议见 `LICENSE`
+第三方声明见 `NOTICE.txt`
+IQ 量化参考 llama.cpp 相关声明保留

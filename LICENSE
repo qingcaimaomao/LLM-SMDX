@@ -1,0 +1,79 @@
+LLM-SMDX Source-Available License, version 1.0
+Copyright (c) 2026 青菜猫猫. All rights reserved.
+
+This license covers the original source code and files in this package,
+except the third-party portions identified in NOTICE.txt and LICENSES/MIT.txt.
+
+1. Non-commercial use
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files, to use, reproduce,
+modify, merge, publish, and distribute the software for non-commercial
+purposes, subject to the conditions below.
+
+"Non-commercial" means use that is not primarily intended for or directed
+toward commercial advantage or monetary compensation. Personal use, hobby
+projects, classroom teaching, academic research, and use by a non-profit
+organization that does not charge for the software or a service built on it
+count as non-commercial use.
+
+2. Commercial use
+
+Any commercial use requires a separate written commercial license from the
+copyright holder. Commercial licenses are granted on an annual basis. The
+fee, term, territory, and scope of use are set out in the commercial
+license agreement. For a commercial license, contact the copyright holder
+through the distribution channel by which you obtained this package.
+
+"Commercial use" includes, without limitation:
+
+  - use by a for-profit company or other for-profit organization, including
+    internal use;
+  - use in a product, service, hosted service, or consulting engagement
+    that generates revenue;
+  - use to provide paid training, integration, support, or customization;
+  - redistribution as part of a commercial product.
+
+3. Third-party components
+
+Some files and portions are derived from ggml / llama.cpp and are licensed
+under the MIT License. They are listed in NOTICE.txt. The full MIT text is
+in LICENSES/MIT.txt. Those portions remain governed by the MIT License,
+and nothing in this license adds restrictions to the rights granted by
+the MIT License for those portions. If this license conflicts with the
+MIT License for an MIT-covered portion, the MIT License controls for that
+portion.
+
+4. Redistribution conditions
+
+If you redistribute the software for a permitted non-commercial purpose,
+you must:
+
+  - keep this license, NOTICE.txt, LICENSES/MIT.txt, and all copyright
+    notices with the distribution;
+  - clearly mark any modified files and keep a short description of the
+    changes;
+  - not use the names "LLM-SMDX", "LLM-SMDX authors", or any contributor's
+    name to endorse or promote a modified version without written
+    permission.
+
+5. No warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
+FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+---
+
+中文说明（方便阅读，以上英文条款为准）
+
+- 个人、学习、教学、科研、非营利且不收费的使用：免费。
+- 公司、营利组织、收费服务、付费咨询/定制、商业产品内使用：需要单独
+  签署商业授权，按年付费；具体费用和范围写在商业授权协议里。
+- ggml / llama.cpp 来的 MIT 部分仍然只受 MIT 约束，见 NOTICE.txt
+  和 LICENSES/MIT.txt；本协议不给这些部分额外加限制。
+- 这不是 OSI 定义的开源许可证，属于 source-available（源码可见）。

@@ -1,0 +1,328 @@
+/* KV */
+
+#include "mt_kv.h"
+#include "mt_quant.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+ 
+
+static inline uint16_t f2h(float f){
+    union { float f; uint32_t u; } v; v.f = f;
+    uint32_t s = (v.u >> 16) & 0x8000u;
+    int32_t  e = (int32_t)((v.u >> 23) & 0xffu) - 127;
+    uint32_t m = v.u & 0x7fffffu;
+    if(e > 15)  return (uint16_t)(s | 0x7c00u);             
+    if(e < -24) return (uint16_t)s;                         
+    if(e < -14){                                            
+        m = (m | 0x800000u) >> (uint32_t)(-14 - e);
+        return (uint16_t)(s | (uint16_t)(m >> 13));
+    }
+    return (uint16_t)(s | ((uint32_t)(e + 15) << 10) | (m >> 13));
+}
+static inline float h2f(uint16_t h){
+    uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1fu;
+    uint32_t m = h & 0x3ffu;
+    union { uint32_t u; float f; } v;
+    if(e == 0){                                             
+        if(m == 0){ v.u = s; return v.f; }
+        float r = (float)m * 5.960464477539063e-08f;        
+        v.u = s; return s ? -r : r;
+    }
+    if(e == 31){ v.u = s | 0x7f800000u | (m << 13); return v.f; }
+    v.u = s | ((e + 112u) << 23) | (m << 13);
+    return v.f;
+}
+
+ 
+static size_t row_bytes(const mt_kv_cache *c){
+    switch(c->kv_type){
+    case MT_KV_F16:  return (size_t)c->kv_dim * 2;
+    case MT_KV_Q8_0: return (size_t)(c->kv_dim / 32) * 34;    
+    case MT_KV_Q4_0: return (size_t)(c->kv_dim / 32) * 18;    
+    case MT_KV_Q4_1: return (size_t)(c->kv_dim / 32) * 20;    
+    case MT_KV_Q5_1: return (size_t)(c->kv_dim / 32) * 24;    
+    default:         return (size_t)c->kv_dim * 4;
+    }
+}
+
+mt_kv_cache *mt_kv_create(int n_layers,int max_ctx,int kv_dim){
+    return mt_kv_create_typed(n_layers, max_ctx, kv_dim, MT_KV_F32);
+}
+
+mt_kv_cache *mt_kv_create_typed_map(int n_layers,int max_ctx,int kv_dim,int kv_type,
+                                const int *is_gdn){
+    if(n_layers<=0||max_ctx<=0||kv_dim<=0)return NULL;
+    if(kv_type != MT_KV_F32 && kv_type != MT_KV_F16 && (kv_dim % 32) != 0) kv_type = MT_KV_F32;
+    mt_kv_cache *c=calloc(1,sizeof(*c));
+    if(!c) return NULL;
+    c->n_layers=n_layers; c->max_ctx=max_ctx; c->kv_dim=kv_dim; c->kv_type=kv_type;
+     
+
+    c->layer_slot=malloc((size_t)n_layers*sizeof(int));
+    if(!c->layer_slot){ free(c); return NULL; }
+    int nslots=0;
+    for(int l=0;l<n_layers;l++){
+        if(is_gdn && is_gdn[l]) c->layer_slot[l] = -1;
+        else                    c->layer_slot[l] = nslots++;
+    }
+    c->n_slots=nslots;
+    size_t rb = row_bytes(c);
+    size_t n=(size_t)nslots*max_ctx*rb;
+    if(n){
+        c->k=calloc(1,n);
+        c->v=calloc(1,n);
+        if(!c->k||!c->v){mt_kv_free(c);return NULL;}
+    }
+     
+    c->tmp=calloc((size_t)max_ctx*kv_dim*2, sizeof(float));
+    if(!c->tmp){mt_kv_free(c);return NULL;}
+    return c;
+}
+
+mt_kv_cache *mt_kv_create_typed(int n_layers,int max_ctx,int kv_dim,int kv_type){
+    return mt_kv_create_typed_map(n_layers,max_ctx,kv_dim,kv_type,NULL);
+}
+
+ 
+
+static size_t row_bytes_of(int kv_dim, int kv_type){
+    switch(kv_type){
+    case MT_KV_F16:  return (size_t)kv_dim * 2;
+    case MT_KV_Q8_0: return (size_t)(kv_dim/32) * 34;
+    case MT_KV_Q4_0: return (size_t)(kv_dim/32) * 18;
+    case MT_KV_Q4_1: return (size_t)(kv_dim/32) * 20;
+    case MT_KV_Q5_1: return (size_t)(kv_dim/32) * 24;
+    default:         return (size_t)kv_dim * 4;
+    }
+}
+
+double mt_kv_plan_bytes(int n_layers,int max_ctx,int kv_dim,int kv_type,
+                        const int *is_gdn,int *out_kv_layers,double *out_per_ctx){
+    if(n_layers<=0||max_ctx<=0||kv_dim<=0) return 0.0;
+    if(kv_type != MT_KV_F32 && kv_type != MT_KV_F16 && (kv_dim % 32) != 0) kv_type = MT_KV_F32;
+    int nkv=0;
+    for(int l=0;l<n_layers;l++) if(!(is_gdn && is_gdn[l])) nkv++;
+    size_t rb = row_bytes_of(kv_dim, kv_type);
+     
+    double per_ctx = (double)nkv*(double)rb*2.0 + (double)kv_dim*2.0*4.0;
+    if(out_kv_layers) *out_kv_layers = nkv;
+    if(out_per_ctx)   *out_per_ctx   = per_ctx;
+    return per_ctx * (double)max_ctx;
+}
+
+ 
+
+int mt_kv_init_gdn(mt_kv_cache *c, int d_conv, int conv_dim,
+                   int n_v_heads, int head_v_dim, int head_k_dim){
+    if(!c || d_conv < 2 || conv_dim <= 0) return -1;
+    if(c->conv_state || c->ssm_state) return 0;    
+    size_t nconv = (size_t)c->n_layers * (size_t)(d_conv - 1) * (size_t)conv_dim;
+    size_t nssm  = (size_t)c->n_layers * (size_t)n_v_heads * (size_t)head_v_dim * (size_t)head_k_dim;
+    c->conv_state = calloc(nconv, sizeof(float));
+    c->ssm_state  = calloc(nssm,  sizeof(float));    
+    if(!c->conv_state || !c->ssm_state) return -1;
+    c->d_conv = d_conv; c->conv_dim = conv_dim;
+    c->n_v_heads = n_v_heads; c->head_v_dim = head_v_dim; c->head_k_dim = head_k_dim;
+    c->conv_pos = 0;
+    return 0;
+}
+
+float *mt_kv_conv_slot(mt_kv_cache *c, int layer){
+    if(!c || !c->conv_state) return NULL;
+    return c->conv_state + (size_t)layer * (size_t)(c->d_conv - 1) * (size_t)c->conv_dim;
+}
+float *mt_kv_ssm_slot(mt_kv_cache *c, int layer){
+    if(!c || !c->ssm_state) return NULL;
+    size_t stride = (size_t)c->n_v_heads * (size_t)c->head_v_dim * (size_t)c->head_k_dim;
+    return c->ssm_state + (size_t)layer * stride;
+}
+
+void mt_kv_free(mt_kv_cache *c){
+    if(!c)return;
+    free(c->layer_slot);
+    free(c->k); free(c->v); free(c->tmp);
+    free(c->conv_state); free(c->ssm_state);
+    free(c);
+}
+
+ 
+
+ 
+static void quantize_row_q4_1(const float *x, block_q4_1 *y, int k){
+    for(int b = 0; b < k/32; b++){
+        const float *xb = x + b*32;
+        float mx = xb[0], mn = xb[0];
+        for(int j = 1; j < 32; j++){ if(xb[j] > mx) mx = xb[j]; if(xb[j] < mn) mn = xb[j]; }
+        float d = (mx - mn) / 15.0f;
+        if(d <= 0) d = 1e-8f;
+        y[b].d = f2h(d); y[b].m = f2h(mn);
+        for(int j = 0; j < 16; j++){
+            int q0 = (int)lroundf((xb[j]     - mn) / d); if(q0 < 0) q0 = 0; if(q0 > 15) q0 = 15;
+            int q1 = (int)lroundf((xb[j + 16] - mn) / d); if(q1 < 0) q1 = 0; if(q1 > 15) q1 = 15;
+            y[b].qs[j] = (uint8_t)(q0 | (q1 << 4));
+        }
+    }
+}
+
+ 
+static void quantize_row_q5_1(const float *x, block_q5_1 *y, int k){
+    for(int b = 0; b < k/32; b++){
+        const float *xb = x + b*32;
+        float mx = xb[0], mn = xb[0];
+        for(int j = 1; j < 32; j++){ if(xb[j] > mx) mx = xb[j]; if(xb[j] < mn) mn = xb[j]; }
+        float d = (mx - mn) / 31.0f;
+        if(d <= 0) d = 1e-8f;
+        y[b].d = f2h(d); y[b].m = f2h(mn);
+        uint8_t qh[4] = {0,0,0,0};
+        uint8_t qs[16];
+        for(int j = 0; j < 32; j++){
+            int q = (int)lroundf((xb[j] - mn) / d); if(q < 0){ q = 0; } if(q > 31){ q = 31; }
+            if(j < 16) qs[j] = (uint8_t)(q & 0xF);
+            else       qs[j - 16] |= (uint8_t)((q & 0xF) << 4);
+            if(q & 0x10) qh[j/8] |= (uint8_t)(1u << (j % 8));
+        }
+        memcpy(y[b].qh, qh, 4);
+        memcpy(y[b].qs, qs, 16);
+    }
+}
+
+void mt_kv_store(mt_kv_cache *c, int layer, int pos, const float *k, const float *v){
+    if(!c||layer<0||layer>=c->n_layers||pos<0||pos>=c->max_ctx) return;
+    int slot = c->layer_slot ? c->layer_slot[layer] : layer;
+    if(slot < 0 || !c->k) return;       
+    size_t rb = row_bytes(c);
+    uint8_t *pk = (uint8_t*)c->k + ((size_t)slot*c->max_ctx + pos)*rb;
+    uint8_t *pv = (uint8_t*)c->v + ((size_t)slot*c->max_ctx + pos)*rb;
+    switch(c->kv_type){
+    case MT_KV_F16: {
+        uint16_t *hk = (uint16_t*)pk;
+        uint16_t *hv = (uint16_t*)pv;
+        for(int i=0;i<c->kv_dim;i++){ hk[i]=f2h(k[i]); hv[i]=f2h(v[i]); }
+        break;
+    }
+    case MT_KV_Q8_0:
+        mt_quantize_row_q8_0(k, (block_q8_0*)pk, c->kv_dim);
+        mt_quantize_row_q8_0(v, (block_q8_0*)pv, c->kv_dim);
+        break;
+    case MT_KV_Q4_0:
+        quantize_row_q4_0(k, (block_q4_0*)pk, c->kv_dim);
+        quantize_row_q4_0(v, (block_q4_0*)pv, c->kv_dim);
+        break;
+    case MT_KV_Q4_1:
+        quantize_row_q4_1(k, (block_q4_1*)pk, c->kv_dim);
+        quantize_row_q4_1(v, (block_q4_1*)pv, c->kv_dim);
+        break;
+    case MT_KV_Q5_1:
+        quantize_row_q5_1(k, (block_q5_1*)pk, c->kv_dim);
+        quantize_row_q5_1(v, (block_q5_1*)pv, c->kv_dim);
+        break;
+    default:
+        memcpy(pk, k, (size_t)c->kv_dim*sizeof(float));
+        memcpy(pv, v, (size_t)c->kv_dim*sizeof(float));
+        break;
+    }
+     
+
+    if(pos + 1 > c->n_used) c->n_used = pos + 1;
+}
+
+ 
+float *mt_kv_layer_f32(mt_kv_cache *c, int layer, int is_v){
+    if(!c || layer < 0 || layer >= c->n_layers) return NULL;
+    int slot = c->layer_slot ? c->layer_slot[layer] : layer;
+    if(slot < 0 || !c->k) return NULL;    
+    if(c->kv_type == MT_KV_F32)
+        return (float*)(is_v ? c->v : c->k) + (size_t)slot*c->max_ctx*c->kv_dim;
+    size_t rb = row_bytes(c);
+    const uint8_t *base = (const uint8_t*)(is_v ? c->v : c->k) + (size_t)slot*c->max_ctx*rb;
+    int rows = c->n_used > 0 ? c->n_used : c->max_ctx;
+    if(rows > c->max_ctx) rows = c->max_ctx;
+    for(int r=0;r<rows;r++){
+        const uint8_t *src = base + (size_t)r*rb;
+        float *dst = c->tmp + ((size_t)r + (is_v ? c->max_ctx : 0))*c->kv_dim;
+        if(c->kv_type == MT_KV_F16){
+            const uint16_t *h = (const uint16_t*)src;
+            for(int i=0;i<c->kv_dim;i++) dst[i] = h2f(h[i]);
+        } else if(c->kv_type == MT_KV_Q4_0){
+            dequantize_row_q4_0((const block_q4_0*)src, dst, c->kv_dim);
+        } else if(c->kv_type == MT_KV_Q4_1){
+            dequantize_row_q4_1((const block_q4_1*)src, dst, c->kv_dim);
+        } else if(c->kv_type == MT_KV_Q5_1){
+            dequantize_row_q5_1((const block_q5_1*)src, dst, c->kv_dim);
+        } else {
+            mt_dequantize_row(MT_GGML_TYPE_Q8_0, src, dst, c->kv_dim);
+        }
+    }
+    return c->tmp + (is_v ? (size_t)c->max_ctx*c->kv_dim : 0);
+}
+
+typedef struct {
+    char magic[8];    
+    int  n_layers, max_ctx, kv_dim, n_used, n_slots, kv_type;
+} mt_kv_hdr;
+
+int mt_kv_save(mt_kv_cache *c, const char *path){
+    FILE *fp = fopen(path, "wb");
+    if(!fp) return -1;
+    mt_kv_hdr h = {"MTKVQ002", c->n_layers, c->max_ctx, c->kv_dim,
+                   c->n_used, c->n_slots, c->kv_type};
+     
+
+    int ok = (fwrite(&h, sizeof(h), 1, fp) == 1);
+    if(ok && c->n_layers > 0)
+        ok = (fwrite(c->layer_slot, sizeof(int), (size_t)c->n_layers, fp) == (size_t)c->n_layers);
+    size_t n = (size_t)c->n_slots * c->max_ctx * row_bytes(c);
+    if(ok && n){
+        ok = (fwrite(c->k, 1, n, fp) == n) && (fwrite(c->v, 1, n, fp) == n);
+    }
+    fclose(fp);
+    if(!ok){ remove(path); return -1; }
+    return 0;
+}
+
+int mt_kv_load(mt_kv_cache *c, const char *path){
+    FILE *fp = fopen(path, "rb");
+    if(!fp) return -1;
+    mt_kv_hdr h;
+    if(fread(&h, sizeof(h), 1, fp) != 1){ fclose(fp); return -1; }
+    if(memcmp(h.magic, "MTKVQ002", 8) != 0){ fclose(fp); return -1; }
+    if(h.n_layers != c->n_layers || h.max_ctx != c->max_ctx || h.kv_dim != c->kv_dim){
+        fclose(fp); return -2;
+    }
+     
+
+    if(h.n_used < 0 || h.n_used > h.max_ctx || h.kv_type != (uint32_t)c->kv_type){
+        fclose(fp); return -2;
+    }
+    int *slots = malloc((size_t)c->n_layers*sizeof(int));
+    if(!slots){ fclose(fp); return -1; }
+    if(fread(slots, sizeof(int), (size_t)c->n_layers, fp) != (size_t)c->n_layers
+       || h.n_slots != c->n_slots || memcmp(slots, c->layer_slot, (size_t)c->n_layers*sizeof(int))){
+        free(slots); fclose(fp); return -2;    
+    }
+    free(slots);
+    size_t n = (size_t)c->n_slots * c->max_ctx * row_bytes(c);
+    if(n){
+        if(fread(c->k, 1, n, fp) != n){ fclose(fp); return -3; }
+        if(fread(c->v, 1, n, fp) != n){ fclose(fp); return -3; }
+    }
+    c->n_used = h.n_used;
+    fclose(fp);
+    return 0;
+}
+
+const char *mt_kv_type_name(int t){
+    switch(t){
+    case MT_KV_F32:  return "f32";
+    case MT_KV_F16:  return "f16";
+    case MT_KV_Q8_0: return "q8_0";
+    case MT_KV_Q5_1: return "q5_1";
+    case MT_KV_Q4_1: return "q4_1";
+    case MT_KV_Q4_0: return "q4_0";
+    }
+    return "?";
+}

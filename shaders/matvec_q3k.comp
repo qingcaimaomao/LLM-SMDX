@@ -1,0 +1,94 @@
+#version 450
+// Vulkan
+
+// SPV
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly  buffer WBuf { uint w[]; };
+layout(set=0, binding=1) readonly  buffer XBuf { float x[]; };
+layout(set=0, binding=2) writeonly buffer YBuf { float y[]; };
+layout(push_constant) uniform PC { uint rows; uint cols; uint w_off; } pc;
+
+ 
+
+uint byte_at(uint off){ return (w[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
+
+uint le32(uint o){ return byte_at(o) | (byte_at(o+1u)<<8u) | (byte_at(o+2u)<<16u) | (byte_at(o+3u)<<24u); }
+
+float fp16_to_f32(uint h){
+    uint s = (h >> 15u) & 1u;
+    uint e = (h >> 10u) & 0x1Fu;
+    uint m = h & 0x3FFu;
+    uint u;
+    if(e == 0u){
+        if(m == 0u) u = s << 31u;
+        else { e = 113u; while((m & 0x400u) == 0u){ m <<= 1u; e--; } m &= 0x3FFu; u = (s<<31u)|(e<<23u)|(m<<13u); }
+    } else if(e == 31u) u = (s<<31u)|0x7F800000u|(m<<13u);
+    else u = (s<<31u)|((e - 15u + 127u)<<23u)|(m<<13u);
+    return uintBitsToFloat(u);
+}
+
+void main(){
+    uint row = gl_GlobalInvocationID.x;
+    if(row >= pc.rows) return;
+    uint nblk = pc.cols / 256u;
+
+     
+    uint w_bytes = pc.w_off * 4u;
+    uint x_base_blk = row * nblk;
+
+    float acc = 0.0;
+
+    for(uint b = 0u; b < nblk; b++){
+        uint bb = w_bytes + (x_base_blk + b) * 110u;    
+
+         
+        uint d_raw = byte_at(bb + 108u) | (byte_at(bb + 109u) << 8u);
+        float d = fp16_to_f32(d_raw);
+
+        /* scales 12 字节 -> llama.cpp 的 aux 位域方案（跟 CPU 版完全一致） */
+        uint a0 = le32(bb+96u), a1 = le32(bb+100u), a2 = le32(bb+104u);
+        uint tmp = a2;
+        uint km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+        uint ax[4];
+        ax[2] = ((a0 >> 4u) & km2) | (((tmp >> 4u) & km1) << 4u);
+        ax[3] = ((a1 >> 4u) & km2) | (((tmp >> 6u) & km1) << 4u);
+        ax[0] = ( a0        & km2) | (((tmp      ) & km1) << 4u);
+        ax[1] = ( a1        & km2) | (((tmp >> 2u) & km1) << 4u);
+         
+        int scales[16];
+        for(int q=0;q<16;q++){
+            int shf = (q & 3) * 8;
+            int v = int((ax[q >> 2] >> uint(shf)) & 0xFFu);
+            scales[q] = (v ^ 0x80) - 0x80;    
+        }
+
+        uint hm_off = bb;         
+        uint qs_off = bb + 32u;   
+
+        uint hm_mask = 1u;
+        int is = 0;
+        for(int n = 0; n < 256; n += 128){
+            uint shift = 0u;    
+            for(int j = 0; j < 4; j++){
+                int sc0 = int(scales[is]); is++;
+                int sc1 = int(scales[is]); is++;
+                float d1 = d * float(sc0 - 32);
+                float d2 = d * float(sc1 - 32);
+                uint xb = b*256u + uint(n) + uint(j)*32u;
+                for(uint l = 0u; l < 16u; l++){
+                    uint qv0 = (byte_at(qs_off + l)      >> shift) & 3u;
+                    uint qv1 = (byte_at(qs_off + l + 16u) >> shift) & 3u;
+                    int w0 = int(qv0) - (((byte_at(hm_off + l)      & hm_mask) != 0u) ? 0 : 4);
+                    int w1 = int(qv1) - (((byte_at(hm_off + l + 16u) & hm_mask) != 0u) ? 0 : 4);
+                    acc += d1 * float(w0) * x[xb + l];
+                    acc += d2 * float(w1) * x[xb + 16u + l];
+                }
+                shift += 2u;
+                hm_mask <<= 1u;
+            }
+            qs_off += 32u;
+             
+        }
+    }
+    y[row] = acc;
+}

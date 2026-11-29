@@ -1,0 +1,84 @@
+#version 450
+// Vulkan
+
+// SPV
+layout(local_size_x = 128) in;
+
+layout(set=0, binding=0) readonly  buffer WBuf { uint  w[]; };
+layout(set=0, binding=1) readonly  buffer XBuf { float x[]; };
+layout(set=0, binding=2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint w_off;    
+} pc;
+
+float fp16_to_fp32(uint h){
+    uint s = (h >> 15) & 1u;
+    uint e = (h >> 10) & 0x1Fu;
+    uint m = h & 0x3FFu;
+    uint u;
+    if(e == 0u){
+        if(m == 0u) u = s << 31;
+        else {
+            e = 127u - 15u + 1u;
+            while((m & 0x400u) == 0u){ m <<= 1u; e--; }
+            m &= 0x3FFu;
+            u = (s<<31)|(e<<23)|(m<<13);
+        }
+    } else if(e == 31u) u = (s<<31)|0x7F800000u|(m<<13);
+    else u = (s<<31)|((e-15u+127u)<<23)|(m<<13);
+    return uintBitsToFloat(u);
+}
+
+uint get_byte(uint base_uint, uint byte_off){
+    uint wi = base_uint + (byte_off >> 2);
+    uint sh = (byte_off & 3u) * 8u;
+    return (w[wi] >> sh) & 0xFFu;
+}
+
+void get_sc_m(uint base_scales, uint j, out uint sc, out uint m){
+    if(j < 4u){
+        sc = get_byte(base_scales, j)     & 63u;
+        m  = get_byte(base_scales, j + 4u) & 63u;
+    } else {
+        sc = (get_byte(base_scales, j + 4u) & 0xFu) | ((get_byte(base_scales, j - 4u) >> 6u) << 4u);
+        m  = (get_byte(base_scales, j + 4u) >> 4u)   | ((get_byte(base_scales, j)      >> 6u) << 4u);
+    }
+}
+
+ 
+
+void main(){
+    uint row = gl_GlobalInvocationID.x;
+    if(row >= pc.rows) return;
+
+    uint nblk = pc.cols / 256u;
+    float acc = 0.0;
+
+    for(uint b = 0u; b < nblk; b++){
+        uint base = pc.w_off + (row * nblk + b) * 36u;
+        uint dw   = w[base];
+        float d    = fp16_to_fp32(dw & 0xFFFFu);
+        float dmin = fp16_to_fp32(dw >> 16);
+        uint x_base = b * 256u;
+
+        for(uint j = 0u; j < 4u; j++){
+            uint sc0, m0, sc1, m1;
+            get_sc_m(base + 1u, 2u*j,     sc0, m0);
+            get_sc_m(base + 1u, 2u*j + 1u, sc1, m1);
+            float d0 = d * float(sc0), mn0 = dmin * float(m0);
+            float d1 = d * float(sc1), mn1 = dmin * float(m1);
+
+            for(uint l = 0u; l < 32u; l++){
+                uint qbyte = get_byte(base + 4u, j * 32u + l);
+                float lo = d0 * float(qbyte & 0xFu) - mn0;
+                float hi = d1 * float(qbyte >> 4)    - mn1;
+                acc += lo * x[x_base + j*64u + l];
+                acc += hi * x[x_base + j*64u + 32u + l];
+            }
+        }
+    }
+    y[row] = acc;
+}

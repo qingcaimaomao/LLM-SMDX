@@ -1,0 +1,51 @@
+#ifndef MT_FORWARD_H
+#define MT_FORWARD_H
+#include "mt_gguf.h"
+#include "mt_family.h"
+#include "mt_kv.h"
+
+typedef struct {
+    int n_layers, n_embd, n_heads, n_kv_heads, n_ff, head_dim, kv_dim, vocab_size;
+    float rope_theta, rms_eps;
+    int   rope_type;
+    float partial_rotary_factor;   
+    int   tok_im_start, tok_im_end;
+    int   n_pos;           
+    int   is_gpt2;         
+    mt_model_info info;   
+
+     
+
+    int   is_hybrid;           
+    int   ssm_d_conv;          
+    int   ssm_d_inner;         
+    int   ssm_d_state;         
+    int   ssm_dt_rank;         
+    int   ssm_n_group;         
+    int   full_attn_interval;  
+    int   n_recr;              
+    int   is_recr[128];        
+} mt_cfg;
+
+int mt_cfg_read(mt_gguf_file *f, mt_cfg *cfg);
+
+ 
+float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
+                      int token_id, int pos,
+                      const float *kv_k, const float *kv_v, int n_kv);
+ 
+float *mt_forward_step_emb(mt_gguf_file *f, const mt_cfg *cfg,
+                           struct mt_kv_cache *kvc, const float *emb, int pos);
+float *mt_forward_step(mt_gguf_file *f, const mt_cfg *cfg,
+                       struct mt_kv_cache *kvc, int token_id, int pos);
+float *mt_forward_step_into(mt_gguf_file *f, const mt_cfg *cfg,
+                            struct mt_kv_cache *kvc, int token_id, int pos,
+                            float *logits_out);
+float *mt_forward_step_gpt2(mt_gguf_file *f, const mt_cfg *cfg,
+                            struct mt_kv_cache *kvc, int token_id, int pos);
+float *mt_forward_batch(mt_gguf_file *f, const mt_cfg *cfg,
+                        mt_kv_cache *kvc, const int *tokens, int n,
+                        int start_pos);
+void mt_forward_deq_cache_clear(void);
+#endif
+

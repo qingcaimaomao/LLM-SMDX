@@ -1,0 +1,170 @@
+LLM-SMDX 第三方组件声明 / Third-Party Notices
+
+本项目的绝大部分代码是自行编写的。以下部分包含来自第三方的
+内容，按原许可条款在此声明。
+
+This project is mostly original work. The parts listed below contain
+third-party content and are reproduced under their original licenses.
+
+
+1) ggml / llama.cpp —— IQ 系列量化码本
+   File: src/mt_iq_tables.h
+   （由 tools/gen_iq_tables.py 从上游 ggml-common.h 提取并重新排布）
+
+   来源 Project : ggml (https://github.com/ggml-org/llama.cpp)
+   涉及内容 What : IQ2/IQ3/IQ1 系列的 lattice 码本数值
+                   (iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid,
+                    iq3s_grid, iq1s_grid, ksigns_iq2xs)
+                   这些数值必须逐字节一致才能解码官方 IQ 模型，
+                   因此原样保留，未作任何修改。
+
+   MIT License
+
+   Copyright (c) 2023-2026 The ggml authors
+   Copyright (c) 2023-2024 The ggml authors (IQ quantisation tables)
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+
+2) 量化格式与 block 布局
+   Files: src/mt_quant.h, src/mt_quant.c
+
+   GGUF 的 block 结构（Q4_K=144B、Q6_K=210B 等）以及 K-quant 的
+   反量化/点积算法，最初按 ggml 的公开格式实现（Bug A/B 修复阶段
+   用 Python 重写自 ggml-cpu/quants.c 的 *_generic 实现）。
+   本项目的实现已改写为自己的代码风格并修过若干上游没有暴露的
+   问题（Q3_K 的 shift 作用域、Q4_K NEON 解包的 scales 索引等），
+   但算法来源仍是 ggml，按 MIT 条款声明。
+   另外，src/mt_quant.c 中的 IQ4_NL 16 项码本（kvalues_iq4nl）
+   同样来自 ggml-common.h，按 MIT 条款声明。
+
+   MIT License, Copyright (c) 2023-2026 The ggml authors
+   （完整条款同上）
+
+
+3) 量化编码器（mt_quantize.c）
+   File: src/mt_quantize.c
+
+   该文件中的编码器按与上游的复用程度分为：
+
+   - 直接照抄（源文件内已标注）：
+     * Q3_K 的 make_q3_quants：照抄 llama.cpp ggml-quants.c
+     * Q3_K 的 quantize_row_q3_K：逐行照抄 llama.cpp
+       quantize_row_q3_K_ref
+     * TQ1_0 的 quantize_row_tq1_0：照抄 llama.cpp
+       quantize_row_tq1_0_ref
+   - 参考后重写：
+     * Q8_0、Q4_K、Q5_K、Q6_K 行编码器，以及
+       set_scale_min_k4 打包
+   - 码本/格式来自上游、编码器自写：
+     * IQ4_NL、IQ4_XS、IQ2_XXS、IQ2_XS、IQ2_S、IQ3_XXS、
+       IQ3_S、IQ1_S、IQ1_M
+       （IQ2/IQ3/IQ1 码本见 src/mt_iq_tables.h；IQ4_NL 的
+        16 项码本在 mt_quant.c / mt_quantize.c 中，来源同为
+        ggml-common.h；搜索策略参考上游，实现为简化版本）
+   - 其余 Q2_K、TQ2_0、MXFP4、Q4_0/Q4_1/Q5_0/Q5_1 编码器
+     按同一套 block 布局实现；本次审计未发现逐行复制标记，
+     暂不列入上述第三方代码条目。
+
+   来源 Project : llama.cpp / ggml
+   (https://github.com/ggml-org/llama.cpp)
+   Copyright (c) 2023-2024 The ggml authors
+   MIT License（完整条款见第 1 节及 LICENSES/MIT.txt）
+
+
+4) 算法与结构参考（非代码复制）
+   - Qwen3.5 / Qwen3-Next Gated DeltaNet（GDN）
+     File: src/mt_forward.c
+     层结构对照 llama.cpp 的 models/qwen35.cpp 与 FLA 的 KDA
+     递推；本项目代码为重写版本，未逐行复制上游源码。此条是
+     算法来源说明，不改变本项目对自身实现的许可。
+   - CLIP ViT / mmproj 张量布局
+     File: src/mt_vision.c
+     标准 CLIP ViT 前向；张量命名与布局遵循 llama.cpp 的
+     mmproj GGUF 约定。实现为自写，详见下方说明。
+   - GGUF 格式、张量命名、chat template
+     属于 ggml / llama.cpp 生态的公开格式与约定；解析、写出和
+     模板实现为本项目自写，不包含上游构建系统、CLI 或后端代码。
+
+
+说明
+====
+
+- 本声明的目的是满足 MIT 协议"在所有副本或实质部分中包含版权声明
+  和许可声明"的要求。
+- 上述内容包含数据、格式、算法，以及 mt_quantize.c 中明确标注的
+  少量编码实现；不包含 ggml 项目的构建系统、CLI、后端
+  （CUDA/Metal/Vulkan）或任何 UI 代码。
+- 若后续再引入其他第三方代码，请在此文件中追加对应条目。
+
+If you redistribute this project, keep this file together with it.
+
+--------------------------------------------------------------------------------
+src/mt_quantize.c
+--------------------------------------------------------------------------------
+Parts of the quantization encoder code in src/mt_quantize.c are adapted from
+llama.cpp
+  https://github.com/ggml-org/llama.cpp
+  Copyright (c) 2023-2024 The ggml authors
+and are used here under the terms of the MIT License, reproduced above.
+
+Specifically:
+- Q8_0, Q4_K, Q5_K, Q6_K block encoders and set_scale_min_k4 packing:
+  reference/re-written.
+- Q3_K (make_q3_quants, quantize_row_q3_K) and TQ1_0: line-by-line copied
+  routines, as marked in the source.
+- IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M:
+  encoders written against the same block layouts; the IQ2/IQ3/IQ1 codebooks
+  are from src/mt_iq_tables.h, and the 16-entry IQ4_NL codebook is reproduced
+  in mt_quant.c / mt_quantize.c from ggml-common.h.
+
+Not part of the MIT-adapted set above:
+- Q2_K, TQ2_0, MXFP4, Q4_0/Q4_1/Q5_0/Q5_1 encoders are implemented against
+  the same general block layouts; the source does not mark them as
+  line-by-line upstream copies. They are not listed here as MIT-adapted code.
+
+--------------------------------------------------------------------------------
+src/mt_vision.c / src/mt_vision.h / src/mt_vision_tool.c
+--------------------------------------------------------------------------------
+Written for this project (no third-party code). The CLIP ViT forward pass
+follows the tensor layout used by llama.cpp's mmproj GGUF convention, which is
+itself MIT licensed (Copyright (c) 2023-2024 The ggml authors).
+
+--------------------------------------------------------------------------------
+src/mt_forward.c — Gated DeltaNet (GDN)
+--------------------------------------------------------------------------------
+The GDN layer structure follows llama.cpp's models/qwen35.cpp and FLA's KDA
+recurrence. The implementation is rewritten in this project's style; no
+upstream source file is included in this package. This note is an
+algorithm-source acknowledgment and does not relicense the project's own code.
+
+--------------------------------------------------------------------------------
+许可证说明 / License map
+--------------------------------------------------------------------------------
+项目原创部分的许可见 LICENSE（LLM-SMDX Source-Available License 1.0）：
+个人/学习/科研/非营利免费，商业使用需要按年签商业授权。
+
+上面列出的 ggml / llama.cpp 部分仍然是 MIT，不适用本项目自定义许可里的
+商业限制。MIT 全文见 LICENSES/MIT.txt。再分发时请把 LICENSE、NOTICE.txt
+和 LICENSES/MIT.txt 一起带上。
+
+The original parts of this project are covered by LICENSE (LLM-SMDX
+Source-Available License 1.0). The ggml / llama.cpp portions listed above
+remain MIT-licensed; the full MIT text is in LICENSES/MIT.txt. Keep all
+three files when redistributing.

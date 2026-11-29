@@ -1,0 +1,71 @@
+#version 450
+// Vulkan
+
+// SPV
+layout(local_size_x = 1) in;
+layout(set=0, binding=0) buffer QBuf { float q[]; };
+layout(set=0, binding=1) buffer KBuf { uint k[]; };
+layout(set=0, binding=2) buffer VBuf { uint v[]; };
+layout(set=0, binding=3) buffer OBuf { float o[]; };
+layout(push_constant) uniform PC { uint n_kv; uint head_dim; uint h; } pc;
+
+ 
+
+float unpack_q4(uint base, uint j){
+    uint byte_idx = (j & 15u);
+    uint u = k[base + 1u + (byte_idx >> 2u)];
+    uint shift = (byte_idx & 3u) * 8u;
+    uint byte = (u >> shift) & 0xFFu;
+    uint nib = (j < 16u) ? (byte & 0xFu) : (byte >> 4u);
+    float d = unpackHalf2x16(k[base]).x;
+    return (float(int(nib) - 8) * d);
+}
+float unpack_q4_v(uint base, uint j){
+    uint byte_idx = (j & 15u);
+    uint u = v[base + 1u + (byte_idx >> 2u)];
+    uint shift = (byte_idx & 3u) * 8u;
+    uint byte = (u >> shift) & 0xFFu;
+    uint nib = (j < 16u) ? (byte & 0xFu) : (byte >> 4u);
+    float d = unpackHalf2x16(v[base]).x;
+    return (float(int(nib) - 8) * d);
+}
+
+void main(){
+     
+    uint h = pc.h;
+    uint hd = pc.head_dim;
+    uint nb = hd / 32u;
+    uint q_base = h * hd;
+
+     
+    float scores[1024];
+    if (pc.n_kv > 1024u) return;
+    float mx = -3.402823e38;
+    for (uint i = 0; i < pc.n_kv; i++) {
+        float s = 0.0;
+        for (uint b = 0; b < nb; b++) {
+            uint kb = (i * nb + b) * 5u;
+            for (uint j = 0; j < 32u; j++)
+                s += q[q_base + b * 32u + j] * unpack_q4(kb, j);
+        }
+        scores[i] = s;
+        if (s > mx) mx = s;
+    }
+     
+    float sum = 0.0;
+    for (uint i = 0; i < pc.n_kv; i++) {
+        scores[i] = exp(scores[i] - mx);
+        sum += scores[i];
+    }
+    if (sum == 0.0) sum = 1.0;
+     
+    for (uint j = 0; j < hd; j++) o[q_base + j] = 0.0;
+    for (uint i = 0; i < pc.n_kv; i++) {
+        float a = scores[i] / sum;
+        for (uint b = 0; b < nb; b++) {
+            uint vb = (i * nb + b) * 5u;
+            for (uint j = 0; j < 32u; j++)
+                o[q_base + b * 32u + j] += a * unpack_q4_v(vb, j);
+        }
+    }
+}

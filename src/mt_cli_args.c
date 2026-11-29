@@ -1,0 +1,143 @@
+#include "mt_cli_args.h"
+#include "mt_kv.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void mt_args_default(mt_cli_args *a){
+    memset(a, 0, sizeof(*a));
+    a->mem_guard_mb = 300;
+    a->gpu_layers   = 0;   
+    a->threads      = 4;
+    a->ctx          = 2048;
+    a->active_cores = 4;
+    a->temp         = 0.8f;
+    a->top_k        = 40;
+    a->top_p        = 0.95f;
+    a->n_predict    = 256;   
+    a->repeat_penalty = 1.1f;
+    a->repeat_last_n  = 64;
+    a->prefill_batch = 16;
+    a->think        = 0;
+    a->http         = 0;
+    a->no_error     = 0;
+    a->http_port    = 13005;
+    a->http_key     = NULL;
+}
+
+void mt_args_help(void){
+#define MT_R "\033[0m"
+#define MT_C "\033[1;36m"
+#define MT_S "\033[1;35m"
+#define MT_O "\033[1;33m"
+#define MT_D "\033[2m"
+#define MT_G "\033[32m"
+
+    fprintf(stderr,
+        "\n" MT_C "LLM-SMDX" MT_R "  " MT_D "-" MT_R "  Mobile GGUF inference engine\n"
+        "\n" MT_S "USAGE" MT_R "\n"
+        "  " MT_G "LLM-SMDX -m model.gguf [options]" MT_R "\n"
+        "\n" MT_S "MODEL" MT_R "\n"
+        "  " MT_O "-m" MT_R " <path>        model file (.gguf)                    " MT_D "[required]" MT_R "\n"
+        "\n" MT_S "PERFORMANCE" MT_R "\n"
+        "  " MT_O "-t" MT_R " <N>           CPU threads                            " MT_D "[default 4]" MT_R "\n"
+        "  " MT_O "-ctx" MT_R " <N>         context window, tokens                  " MT_D "[default 2048]" MT_R "\n"
+        "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default 8]" MT_R "\n"
+        "  " MT_O "-no-mmap" MT_R "       load weights into heap, skip page cache\n"
+        "\n" MT_S "BACKENDS" MT_R "\n"
+        "  " MT_O "-gpu" MT_R " <N>         offload N layers to GPU backend         " MT_D "[default 0]" MT_R "\n"
+        "  " MT_O "-npu" MT_R " <N>         offload N layers to NPU                 " MT_D "[experimental]" MT_R "\n"
+        "               " MT_D "or set" MT_R " " MT_O "MT_NPU=N" MT_R " " MT_D "in the environment" MT_R "\n"
+        "  " MT_O "-kv" MT_R " <type>       KV cache: f32|f16|q8_0|q5_1|q4_1|q4_0\n"
+        "               " MT_D "f32 4.0B/cell ... q5_1 0.75B (best trade-off) ... q4_0 0.56B" MT_R "\n"
+        "               " MT_D "[default f32]" MT_R "\n"
+        "\n" MT_S "SAMPLING" MT_R "\n"
+        "  " MT_O "-temp" MT_R " <f>        temperature                            " MT_D "[default 0.80]" MT_R "\n"
+        "  " MT_O "-topk" MT_R " <N>        top-k sampling                         " MT_D "[default 40]" MT_R "\n"
+        "  " MT_O "-topp" MT_R " <f>        top-p sampling                         " MT_D "[default 0.95]" MT_R "\n"
+        "  " MT_O "-n" MT_R " <N>           max new tokens                         " MT_D "[default 32]" MT_R "\n"
+        "  " MT_O "-seed" MT_R " <N>        fixed RNG seed                         " MT_D "[default random]" MT_R "\n"
+        "\n" MT_S "PROMPT" MT_R "\n"
+        "  " MT_O "-system" MT_R " <str>    custom system prompt\n"
+        "  " MT_O "-no-system" MT_R "      skip system prompt\n"
+        "  " MT_O "-no-chatml" MT_R "      disable ChatML template\n"
+        "\n" MT_S "SAFETY" MT_R "\n"
+        "  " MT_O "-mem-guard" MT_R " <MB> stop if available RAM drops below     " MT_D "[default 300, 0=off]" MT_R "\n"
+        "\n" MT_S "HTTP" MT_R "\n"
+        "  " MT_O "-http" MT_R "          start an OpenAI-style endpoint on port 13005\n"
+        "               " MT_D "shares this CLI's context, personal use only" MT_R "\n"
+        "  " MT_O "-no-error" MT_R "      skip the pre-flight memory check (run at your own risk)\n"
+        "  " MT_O "-http-port" MT_R " <N>  change the listen port\n"
+        "  " MT_O "-http-key" MT_R " <str> require Authorization: Bearer <str>\n"
+        "\n" MT_S "DEBUG" MT_R "\n"
+        "  " MT_O "-dev" MT_R "           print kv_check / prefill / profile timings\n"
+        "  " MT_O "-v" MT_R "             verbose output\n"
+        "\n" MT_S "SHELL" MT_R "\n"
+        "  " MT_O "-h, --help" MT_R "    this help\n"
+        "  " MT_O "/exit, /quit" MT_R "   leave the shell\n"
+        "  " MT_O "/clear" MT_R "        reset context\n"
+        "  " MT_O "/info" MT_R "         show current state\n"
+        "  " MT_O "/save" MT_R " <path>   dump KV cache\n"
+        "  " MT_O "/load" MT_R " <path>   restore KV cache\n"
+        "\n");
+}
+
+int mt_args_parse(int argc, char **argv, mt_cli_args *a){
+    mt_args_default(a);
+    for(int i=1;i<argc;i++){
+        const char *k = argv[i];
+        if(!strcmp(k,"-h")||!strcmp(k,"--help")){ a->help=1; continue; }
+        if(!strcmp(k,"-think")){ a->think=1; continue; }
+        if(!strcmp(k,"-v")){ a->verbose=1; continue; }
+        if(!strcmp(k,"-f32")){ a->force_f32=1; continue; }
+        if(!strcmp(k,"-no-chatml")){ a->no_chatml=1; continue; }
+        if(!strcmp(k,"-no-system")){ a->no_system=1; continue; }
+        if(!strcmp(k,"-no-mmap")){ a->no_mmap=1; continue; }    
+        if(!strcmp(k,"-mmap")){ a->no_mmap=0; continue; }
+        if(!strcmp(k,"-dev")||!strcmp(k,"-debug")){ a->dev=1; continue; }
+        if(!strcmp(k,"-http")){ a->http=1; continue; }
+        if(i+1>=argc){
+            fprintf(stderr,"missing value for %s\n",k); return -1;
+        }
+        const char *v = argv[++i];
+        if     (!strcmp(k,"-m"))    a->model_path=v;
+        else if(!strcmp(k,"-gpu") || !strcmp(k,"-gpu-n"))  a->gpu_layers = atoi(v);
+        else if(!strcmp(k,"-t") || !strcmp(k,"-cpu-n"))    a->threads    = atoi(v);
+        else if(!strcmp(k,"-ctx"))  a->ctx          = atoi(v);
+        else if(!strcmp(k,"-ag"))   a->active_cores = atoi(v);
+        else if(!strcmp(k,"-temp")) a->temp         = (float)atof(v);
+        else if(!strcmp(k,"-topk")) a->top_k        = atoi(v);
+        else if(!strcmp(k,"-topp")) a->top_p        = (float)atof(v);
+        else if(!strcmp(k,"-n"))    a->n_predict    = atoi(v);
+        else if(!strcmp(k,"-r")||!strcmp(k,"--repeat-penalty")) a->repeat_penalty = (float)atof(v);
+        else if(!strcmp(k,"-rn")||!strcmp(k,"--repeat-last-n")) a->repeat_last_n = atoi(v);
+        else if(!strcmp(k,"-system")) a->system_prompt = v;
+        else if(!strcmp(k,"-pb"))   a->prefill_batch = atoi(v);
+        else if(!strcmp(k,"-seed")) a->seed         = (unsigned)strtoul(v,NULL,10);
+        else if(!strcmp(k,"-npu")||!strcmp(k,"-npu-n")) a->npu_layers = (int)strtol(v,NULL,10);
+        else if(!strcmp(k,"-mem-guard")||!strcmp(k,"-memguard")) a->mem_guard_mb = (int)strtol(v,NULL,10);
+        else if(!strcmp(k,"-no-error"))  a->no_error  = 1;
+        else if(!strcmp(k,"-http-port")) a->http_port = atoi(v);
+        else if(!strcmp(k,"-http-key"))  a->http_key  = v;
+        else if(!strcmp(k,"-kv")||!strcmp(k,"-kv-type")){
+            if(!strcmp(v,"f32"))                a->kv_type = MT_KV_F32;
+            else if(!strcmp(v,"f16"))           a->kv_type = MT_KV_F16;
+            else if(!strcmp(v,"q8")||!strcmp(v,"q8_0")) a->kv_type = MT_KV_Q8_0;
+            else if(!strcmp(v,"q5_1"))          a->kv_type = MT_KV_Q5_1;
+            else if(!strcmp(v,"q4_1"))          a->kv_type = MT_KV_Q4_1;
+            else if(!strcmp(v,"q4")||!strcmp(v,"q4_0")) a->kv_type = MT_KV_Q4_0;
+            else { fprintf(stderr, "-kv: f32|f16|q8_0|q5_1|q4_1|q4_0\n"); return -1; }
+        }
+        else { fprintf(stderr,"unknown arg: %s\n",k); return -1; }
+    }
+    if(a->help) return 0;
+     
+    if(a->http_key && a->http_key[0]) a->http = 1;
+    if(!a->model_path){ fprintf(stderr,"-m <model.gguf> required\n"); return -1; }
+    if(a->ctx < 8){
+        fprintf(stderr, "-ctx must be >= 8 (got %d)\n", a->ctx);
+        return -1;
+    }
+    if(a->n_predict < 0) return -1;
+    return 0;
+}
