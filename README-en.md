@@ -5,13 +5,22 @@
 <h1 align="center">LLM-SMDX</h1>
 
 <p align="center">
-  A C implementation of a GGUF / .mtmd inference runtime<br>
-  CPU is the default backend<br>
-  OpenGL Vulkan 1.1 OpenGL ES CUDA are optional backends
+  <img src="assets/icon-mark.png" width="220" alt="LLM-SMDX mark">
+</p>
+<p align="center">
+  <i>This chicken tried to run the chicken-401B model in its own brain, and ended up cooked. 🍗</i><br>
+  <b>Specs:</b><br>
+  Brain Processor: chicken-KFC10<br>
+  Clock Speed: 5.0GHz (Pecking rate)<br>
+  Memory: 200g chicken brain capacity<br>
+  Cooling: Natural air cooling<br>
+  <b>Failure Reason:</b> Due to the massive parameter count of the 401B model, the brain's compute power overloaded, causing a thermal runaway. It eventually turned into a delicious KFC Original Recipe Chicken.
 </p>
 
 <p align="center">
-  <img src="assets/icon-mark.png" width="220" alt="LLM-SMDX mark">
+  A C implementation of a GGUF / .mtmd inference runtime<br>
+  CPU is the default backend<br>
+  OpenGL Vulkan 1.1 OpenGL ES CUDA are optional backends
 </p>
 
 **Current build LLM-SMDX** Chinese documentation [README-cn.md](README-cn.md)

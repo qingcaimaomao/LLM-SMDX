@@ -5,13 +5,26 @@
 <h1 align="center">LLM-SMDX</h1>
 
 <p align="center">
-  用 C 实现的 GGUF / .mtmd 推理运行时<br>
-  默认使用 CPU<br>
-  OpenGL Vulkan 1.1 OpenGL ES CUDA 为可选后端
+  <img src="assets/icon-mark.png" width="220" alt="LLM-SMDX mark">
+</p>
+<p align="center">
+  <img src="assets/icon-mark.png" width="220" alt="LLM-SMDX mark">
 </p>
 
 <p align="center">
-  <img src="assets/icon-mark.png" width="220" alt="LLM-SMDX mark">
+  <i>这只鸡试图在自己的脑子里运行 chicken-401B 模型，结果熟了 🍗</i><br>
+  <b>算力参数:</b><br>
+  大脑处理器: chicken-KFC10<br>
+  大脑主频: 吃米频率 5.0GHz<br>
+  内存: 200g 鸡脑容量<br>
+  散热系统: 自然风冷<br>
+  <b>失败原因:</b> 由于 401B 模型参数量过大，大脑算力过载，引发热失控，最终变成了一道美味的 KFC 吮指原味鸡。
+</p>
+
+<p align="center">
+  用 C 实现的 GGUF / .mtmd 推理运行时<br>
+  默认使用 CPU<br>
+  OpenGL Vulkan 1.1 OpenGL ES CUDA 为可选后端
 </p>
 
 **当前构建 LLM-SMDX** 中文文档为本文件 English [README-en.md](README-en.md)
