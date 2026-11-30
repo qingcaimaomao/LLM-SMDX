@@ -12,3 +12,4 @@ build/
 *.bak*
 .DS_Store
 g2work/
+chicken/
