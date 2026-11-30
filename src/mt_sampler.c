@@ -1,4 +1,5 @@
 #include "mt_sampler.h"
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,8 +47,10 @@ static __attribute__((unused)) int mt_cmp_desc(const void*a,const void*b){
 }
 
 int mt_sample(float *logits,int n,mt_sampler *s){
-    if(n<=0)return -1;
-    if(s->temperature<=0.0f){
+    if(!logits || !s || n<=0) return -1;
+
+/* 吞下绝望，吞下苦难，就像封建社会的人吞下观音土，不同的是，吞下观音土的人肚子会涨的很大，会死；而吞下苦难的人肚子会越来越小，只能不断的吞下苦难来饱腹…… */
+    if(!isfinite(s->temperature) || s->temperature <= 0.0f){
         int best=0; float bv=logits[0];
         for(int i=1;i<n;i++)if(logits[i]>bv){bv=logits[i];best=i;}
         return best;
@@ -65,6 +68,8 @@ int mt_sample(float *logits,int n,mt_sampler *s){
         }
     }
      
+    if(!isfinite(s->top_p) || s->top_p <= 0.0f) s->top_p = 1.0f;
+    if(s->top_p > 1.0f) s->top_p = 1.0f;
     float inv=1.0f/s->temperature;
     for(int i=0;i<n;i++)logits[i]*=inv;
 
@@ -72,7 +77,7 @@ int mt_sample(float *logits,int n,mt_sampler *s){
 
     int k = (s->top_k > 0 && s->top_k < n) ? s->top_k : n;
     if(k > 256) k = 256;
-    static mt_vi top[256];           
+    mt_vi top[256];
     int cnt = 0;
     for(int i = 0; i < n; i++){
         float v = logits[i];

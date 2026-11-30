@@ -101,9 +101,8 @@ have_lib:
  
 
 static void *align128(size_t bytes){
-     
-
     if(bytes == 0) bytes = 128;
+    if(bytes > SIZE_MAX - 128 - sizeof(void*)) return NULL;
     size_t need = bytes + 128 + sizeof(void*);
     unsigned char *raw = (unsigned char*)malloc(need);
     if(!raw) return NULL;
@@ -118,12 +117,19 @@ static void align128_free(void *p){
     free(raw);
 }
 
+static int check_rows_cols(int rows, int cols){
+    if(rows <= 0 || cols <= 0) return -1;
+    if((size_t)rows > SIZE_MAX / (size_t)cols) return -1;
+    if((size_t)rows * (size_t)cols > SIZE_MAX / sizeof(float)) return -1;
+    return 0;
+}
+
 int mt_nnapi_available(void){ return load_all(); }
 const char *mt_nnapi_info(void){ return g_info; }
 
 int mt_nnapi_gemv(const float *W, const float *x, float *y, int rows, int cols){
     if(!load_all()) return -1;
-    if(!W || !x || !y || rows<=0 || cols<=0) return -1;
+    if(!W || !x || !y || check_rows_cols(rows, cols) != 0) return -1;
 
     ANeuralNetworksModel *m = NULL;
     ANeuralNetworksCompilation *c = NULL;
@@ -134,6 +140,7 @@ int mt_nnapi_gemv(const float *W, const float *x, float *y, int rows, int cols){
     void  *scratch = NULL;
     void  *scrub_b = NULL, *scrub_a = NULL;
     int rc = -1;
+    /* 蛋糕是个谎言 */
 
     if(pModelCreate(&m) != ANN_OK){ rc = -10; goto done; }
 
@@ -338,7 +345,7 @@ int mt_nnapi_selftest(void){
     yc = (float*)align128((size_t)rows*sizeof(float));
     if(!W||!x||!yg||!yc){ align128_free(W); align128_free(x); align128_free(yg); align128_free(yc); return -1; }
     srand(99);
-    for(int i=0;i<rows*cols;i++) W[i] = (float)(rand()%1000)/1000.f - 0.5f;
+    for(size_t i=0;i<(size_t)rows*(size_t)cols;i++) W[i] = (float)(rand()%1000)/1000.f - 0.5f;
     for(int i=0;i<cols;i++)      x[i] = (float)(rand()%1000)/1000.f - 0.5f;
     int rc = mt_nnapi_gemv(W, x, yg, rows, cols);
     if(rc != 0){ align128_free(W); align128_free(x); align128_free(yg); align128_free(yc); return rc; }

@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <time.h>
 #include <ctype.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -20,6 +21,8 @@
 #include "mt_bpe.h"
 #include "mt_sampler.h"
 #include "mt_ref.h"
+#include "mt_family.h"
+#include "mt_json.h"
 
 static mt_gguf_file *g_f = NULL;
 static mt_cfg         g_cfg;
@@ -41,117 +44,26 @@ static long now_ms(void){
 
  
  
-static int json_str(const char *json, const char *key, char *out, int cap){
-    char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if(!p) return 0;
-    p += strlen(pat);
-    while(*p && *p != ':') p++;
-    if(*p != ':') return 0;
-    p++;
-    while(*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if(*p != '"') return 0;
-    p++;
-    int n = 0;
-    while(*p && *p != '"' && n < cap-1){
-        if(*p == '\\' && p[1]){
-            p++;
-            switch(*p){
-                case 'n': out[n++] = '\n'; break;
-                case 't': out[n++] = '\t'; break;
-                case 'r': out[n++] = '\r'; break;
-                case '"': out[n++] = '"';  break;
-                case '\\': out[n++] = '\\'; break;
-                case 'u': {
-                     
-                    unsigned v = 0;
-                    for(int i = 0; i < 4 && p[1]; i++){ p++; char c = *p;
-                        if(c >= '0' && c <= '9') v = v*16 + (unsigned)(c-'0');
-                        else if(c >= 'a' && c <= 'f') v = v*16 + (unsigned)(c-'a'+10);
-                        else if(c >= 'A' && c <= 'F') v = v*16 + (unsigned)(c-'A'+10);
-                    }
-                    if(v < 0x80) out[n++] = (char)v;
-                    else { out[n++] = '?'; }
-                    break;
-                }
-                default: out[n++] = *p; break;
-            }
-            p++;
-        } else out[n++] = *p++;
-    }
-    out[n] = 0;
-    return 1;
-}
-
- 
-static int json_last_content(const char *json, char *out, int cap){
-    char pat[] = "\"content\"";
-    const char *p = json, *last = NULL;
-    while((p = strstr(p, pat)) != NULL){ last = p; p += strlen(pat); }
-    if(!last) return 0;
-     
-    const char *q = last + strlen(pat);
-    while(*q && *q != ':') q++;
-    if(*q != ':') return 0;
-    q++;
-    while(*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-    if(*q != '"') return 0;
-    q++;
-    int n = 0;
-    while(*q && *q != '"' && n < cap-1){
-        if(*q == '\\' && q[1]){
-            q++;
-            switch(*q){
-                case 'n': out[n++] = '\n'; break;
-                case 't': out[n++] = '\t'; break;
-                case 'r': out[n++] = '\r'; break;
-                case '"': out[n++] = '"';  break;
-                case '\\': out[n++] = '\\'; break;
-                case 'u': {
-                    unsigned v = 0;
-                    for(int i = 0; i < 4 && q[1]; i++){ q++; char c = *q;
-                        if(c >= '0' && c <= '9') v = v*16 + (unsigned)(c-'0');
-                        else if(c >= 'a' && c <= 'f') v = v*16 + (unsigned)(c-'a'+10);
-                        else if(c >= 'A' && c <= 'F') v = v*16 + (unsigned)(c-'A'+10);
-                    }
-                    if(v < 0x80) out[n++] = (char)v;
-                    else { out[n++] = '?'; }
-                    break;
-                }
-                default: out[n++] = *q; break;
-            }
-            q++;
-        } else out[n++] = *q++;
-    }
-    out[n] = 0;
-    return 1;
-}
-
- 
 static void json_escape(const char *s, char *out, int cap){
-    int n = 0;
-    for(; *s && n < cap-8; s++){
+    size_t n = 0;
+    if(cap <= 0) return;
+    for(; *s && n + 1 < (size_t)cap; s++){
         unsigned char c = (unsigned char)*s;
-        if(c == '"' || c == '\\'){ out[n++] = '\\'; out[n++] = c; }
-        else if(c == '\n'){ out[n++] = '\\'; out[n++] = 'n'; }
-        else if(c == '\r'){ out[n++] = '\\'; out[n++] = 'r'; }
-        else if(c == '\t'){ out[n++] = '\\'; out[n++] = 't'; }
-        else if(c < 0x20) {   }
-        else out[n++] = (char)c;
+        if(c == '"' || c == '\\'){
+            if(n + 2 >= (size_t)cap) break;
+            out[n++] = '\\'; out[n++] = c;
+        } else if(c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f'){
+            if(n + 2 >= (size_t)cap) break;
+            out[n++] = '\\';
+            out[n++] = c == '\n' ? 'n' : c == '\r' ? 'r' : c == '\t' ? 't' : c == '\b' ? 'b' : 'f';
+        } else if(c < 0x20){
+            if(n + 6 >= (size_t)cap) break;
+            out[n++] = '\\'; out[n++] = 'u'; out[n++] = '0'; out[n++] = '0';
+            out[n++] = (char)('0' + ((c >> 4) & 0xF));
+            out[n++] = (char)((c & 0xF) < 10 ? '0' + (c & 0xF) : 'a' + (c & 0xF) - 10);
+        } else out[n++] = (char)c;
     }
     out[n] = 0;
-}
-
-static int json_int(const char *json, const char *key){
-    char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if(!p) return 0;
-    p += strlen(pat);
-    while(*p && *p != ':') p++;
-    if(*p != ':') return 0;
-    p++;
-    while(*p == ' ' || *p == '\t') p++;
-    return atoi(p);
 }
 
 static int  utf8_cut(const char *b, int n);
@@ -325,9 +237,10 @@ static int gen_from_prompt(const char *user_text, char *out, int cap, int max_to
 
 static void send_all(int fd, const char *buf, int len){
     while(len > 0){
-        int w = (int)send(fd, buf, (size_t)len, 0);
+        ssize_t w = send(fd, buf, (size_t)len, 0);
+        if(w < 0 && errno == EINTR) continue;
         if(w <= 0) return;
-        buf += w; len -= w;
+        buf += w; len -= (int)w;
     }
 }
 
@@ -371,117 +284,219 @@ static void respond(int fd, int code, const char *ctype, const char *body){
 /* 网站:请接受我的曲奇饼干 */
 /* 我想你看见了这条注释，救救我，我因为不接受网站的曲奇被封印在了代码里 */
 
+static const char *g_api_key = NULL;
+
+static int http_header(const char *req, int hdr_end, const char *name, char *out, size_t cap){
+    if(!req || hdr_end <= 0 || !name || !out || cap == 0) return 0;
+    const char *end = req + hdr_end;
+    const char *line = req;
+    size_t nlen = strlen(name);
+    while(line < end){
+        const char *nl = memchr(line, '\n', (size_t)(end - line));
+        if(!nl) break;
+        size_t len = (size_t)(nl - line);
+        if(len && line[len-1] == '\r') len--;
+        if(len > nlen && line[nlen] == ':' && strncasecmp(line, name, nlen) == 0){
+            const char *v = line + nlen + 1;
+            const char *ve = line + len;
+            while(v < ve && (*v == ' ' || *v == '\t')) v++;
+            while(ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t vn = (size_t)(ve - v);
+            if(vn >= cap) return -1;
+            memcpy(out, v, vn);
+            out[vn] = 0;
+            return 1;
+        }
+        line = nl + 1;
+    }
+    return 0;
+}
+
+static int http_authorized(const char *req, int hdr_end, const char *path){
+    if(!g_api_key || !g_api_key[0]) return 1;
+    char auth[512];
+    int hr = http_header(req, hdr_end, "Authorization", auth, sizeof auth);
+    if(hr > 0){
+        const char *p = auth;
+        if(strncasecmp(p, "Bearer ", 7) == 0) p += 7;
+        if(strlen(p) == strlen(g_api_key) && memcmp(p, g_api_key, strlen(p)) == 0) return 1;
+    }
+    const char *q = strstr(path, "key=");
+    if(q && strlen(g_api_key) > 0){
+        q += 4;
+        const char *e = q;
+        while(*e && *e != '&' && *e != ' ') e++;
+        if((size_t)(e - q) == strlen(g_api_key) && memcmp(q, g_api_key, (size_t)(e - q)) == 0) return 1;
+    }
+    return 0;
+}
+
+static int http_copy(char *dst, size_t cap, const char *src){
+    if(!dst || cap == 0) return -1;
+    if(!src) src = "";
+    size_t n = strlen(src);
+    if(n >= cap) return -1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+    return 0;
+}
+
+static int send_error(int fd, int code, const char *msg){
+    char body[256];
+    snprintf(body, sizeof body, "{\"error\":{\"message\":\"%s\"}}", msg ? msg : "error");
+    respond(fd, code, "application/json", body);
+    return 0;
+}
+
 static int handle_one(int fd){
-    char *req = (char*)calloc(1, 1<<20);    
+    enum { MAX_REQ = 1 << 20, MAX_HEADER = 64 << 10 };
+    char *req = (char*)calloc(1, (size_t)MAX_REQ + 1);
     if(!req) return -1;
-    int got = 0, total = 0, hdr_end = -1;
-    while(got < (1<<20)-1){
-        int r = (int)recv(fd, req+total, (size_t)((1<<20)-1-total), 0);
+    int total = 0, hdr_end = -1;
+    long long cl = -1;
+    int read_error = 0;
+    /* bilibili上的视频真好看！ */
+
+    while(total < MAX_REQ){
+        ssize_t r = recv(fd, req + total, (size_t)(MAX_REQ - total), 0);
+        if(r < 0 && errno == EINTR) continue;
         if(r <= 0) break;
-        total += r;
+        total += (int)r;
         if(hdr_end < 0){
             char *p = strstr(req, "\r\n\r\n");
-            if(p){ hdr_end = (int)(p - req) + 4; }
-        }
-        if(hdr_end > 0){
-             
-            int cl = 0;
-            char *p = strstr(req, "Content-Length:");
-            if(!p) p = strstr(req, "content-length:");
-            if(p) cl = atoi(p + 15);
-            if(total >= hdr_end + cl) break;
-        }
-    }
-    if(total <= 0){ free(req); return -1; }
-
-    char method[8] = {0}, path[256] = {0};
-    sscanf(req, "%7s %255s", method, path);
-
-    if(!strcmp(method, "GET")){
-        char body[512];
-        snprintf(body, sizeof body,
-                 "{\"status\":\"ok\",\"model\":\"%s\",\"ctx\":%d,\"engine\":\"LLM-SMDX\"}",
-                 "LLM-SMDX", g_ctx);
-        respond(fd, 200, "application/json", body);
-    } else if(!strcmp(method, "POST") &&
-              (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/v1/completions"))){
-        char *body = req + (hdr_end > 0 ? hdr_end : 0);
-        char user[8192] = {0};
-        char prompt[8192] = {0};
-        if(!json_last_content(body, user, sizeof user)){
-            json_str(body, "prompt", prompt, sizeof prompt);
-            snprintf(user, sizeof user, "%s", prompt);
-        }
-        if(!user[0]){
-            respond(fd, 400, "application/json",
-                    "{\"error\":{\"message\":\"empty prompt\"}}");
-            free(req); return 0;
-        }
-         
-
-         
-        int req_max = g_max_tokens;
-        { int v = json_int(body, "max_tokens");
-          if(v > 0) req_max = v; }
-        int sfd = -1;
-        {
-            const char *sp = strstr(body, "\"stream\"");
-            int want_stream = 0;
-            if(sp){
-                sp += 8;
-                while(*sp && *sp != ':') sp++;
-                if(*sp == ':'){ sp++;
-                    while(*sp == ' ' || *sp == '\t') sp++;
-                    if(strncmp(sp, "true", 4) == 0) want_stream = 1;
+            if(p){
+                hdr_end = (int)(p - req) + 4;
+                if(hdr_end > MAX_HEADER){ read_error = 431; break; }
+                char cv[64];
+                int hr = http_header(req, hdr_end, "Content-Length", cv, sizeof cv);
+                if(hr < 0){ read_error = 400; break; }
+                if(hr > 0){
+                    errno = 0;
+                    char *ep = NULL;
+                    cl = strtoll(cv, &ep, 10);
+                    if(errno || ep == cv || *ep || cl < 0){ read_error = 400; break; }
+                    if(cl > MAX_REQ - hdr_end){ read_error = 413; break; }
                 }
             }
-            if(want_stream){
-                sfd = fd;
-                static const char SSE_HDR[] =
-                    "HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/event-stream\r\n"
-                    "Cache-Control: no-cache\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
-                    "Transfer-Encoding: chunked\r\n"
-                    "Connection: close\r\n\r\n";
-                send_all(fd, SSE_HDR, (int)strlen(SSE_HDR));
-            }
         }
-
-        char *out = (char*)malloc(1<<16);
-        if(!out){ free(req); return -1; }
-        out[0] = 0;
-        long t0 = now_ms();
-        int pn = 0;
-        (void)t0;
-        int gn = gen_from_prompt(user, out, 1<<16, req_max, &pn, sfd);
-        long t1 = now_ms();
-
-        char *esc = (char*)malloc(1<<17);
-        if(!esc){ free(out); free(req); return -1; }
-        json_escape(out, esc, 1<<17);
-
-        char *resp = (char*)malloc(1<<18);
-        if(!resp){ free(esc); free(out); free(req); return -1; }
-        snprintf(resp, 1<<18,
-                 "{\"id\":\"chatcmpl-mt\",\"object\":\"chat.completion\",\"created\":%ld,"
-                 "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
-                 "\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},"
-                 "\"finish_reason\":\"stop\"}],"
-                 "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                 (long)time(NULL), esc, pn, gn > 0 ? gn : 0, pn + (gn > 0 ? gn : 0));
-        if(sfd > 0){
-             
-            send_all(fd, "0\r\n\r\n", 5);
-        } else {
-            respond(fd, 200, "application/json", resp);
-        }
-        fprintf(stderr, "[http] %.0fms total\n", (double)(t1-t0));
-        free(resp); free(esc); free(out);
-    } else {
-        respond(fd, 404, "application/json", "{\"error\":{\"message\":\"not found\"}}");
+        if(hdr_end > 0 && cl >= 0 && total >= hdr_end + (int)cl) break;
+        if(hdr_end > 0 && cl < 0 && total >= hdr_end) break;
     }
-    free(req);
+    if(total <= 0){ free(req); return -1; }
+    if(read_error){
+        send_error(fd, read_error, read_error == 413 ? "request body too large" :
+                   read_error == 431 ? "request headers too large" : "bad request");
+        free(req); return 0;
+    }
+    if(hdr_end <= 0){ send_error(fd, 400, "bad request"); free(req); return 0; }
+    if(cl < 0){
+        if(strncmp(req, "POST ", 5) == 0){ send_error(fd, 411, "Content-Length required"); free(req); return 0; }
+        cl = 0;
+    }
+    if(total < hdr_end + (int)cl){ send_error(fd, 400, "truncated request body"); free(req); return 0; }
+    req[total] = 0;
+
+    char method[8] = {0}, path[256] = {0};
+    if(sscanf(req, "%7s %255s", method, path) != 2){ send_error(fd, 400, "bad request line"); free(req); return 0; }
+
+    if(!strcmp(method, "OPTIONS")){
+        static const char opt[] = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
+                                  "Access-Control-Allow-Headers: *\r\n"
+                                  "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                                  "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        send_all(fd, opt, (int)strlen(opt));
+        free(req); return 0;
+    }
+
+    if(!strcmp(method, "GET")){
+        if(!strcmp(path, "/health") || !strcmp(path, "/")){
+            char body[512];
+            snprintf(body, sizeof body,
+                     "{\"status\":\"ok\",\"model\":\"%s\",\"ctx\":%d,\"engine\":\"LLM-SMDX\"}",
+                     "LLM-SMDX", g_ctx);
+            respond(fd, 200, "application/json", body);
+        } else if(!strcmp(path, "/v1/models")){
+            if(!http_authorized(req, hdr_end, path)){ send_error(fd, 401, "unauthorized"); free(req); return 0; }
+            char body[512];
+            snprintf(body, sizeof body,
+                     "{\"object\":\"list\",\"data\":[{\"id\":\"LLM-SMDX\",\"object\":\"model\",\"owned_by\":\"local\"}]}");
+            respond(fd, 200, "application/json", body);
+        } else respond(fd, 404, "application/json", "{\"error\":{\"message\":\"not found\"}}");
+        free(req); return 0;
+    }
+
+    if(strcmp(method, "POST") || (strcmp(path, "/v1/chat/completions") && strcmp(path, "/v1/completions"))){
+        send_error(fd, 404, "not found");
+        free(req); return 0;
+    }
+    if(!http_authorized(req, hdr_end, path)){ send_error(fd, 401, "unauthorized"); free(req); return 0; }
+    if(cl <= 0){ send_error(fd, 400, "empty request body"); free(req); return 0; }
+
+    char *body = req + hdr_end;
+    char jerr[128];
+    mt_json_value *j = mt_json_parse(body, jerr, sizeof jerr);
+    if(!j){ send_error(fd, 400, "invalid JSON"); free(req); return 0; }
+
+    char user[8192] = {0};
+    const char *content = mt_json_get_last_string(j, "content");
+    const char *prompt = mt_json_get_string(j, "prompt");
+    const char *src = content ? content : prompt;
+    if(!src || !src[0]){
+        mt_json_free(j); send_error(fd, 400, "empty prompt"); free(req); return 0;
+    }
+    if(http_copy(user, sizeof user, src) != 0){
+        mt_json_free(j); send_error(fd, 413, "prompt too large"); free(req); return 0;
+    }
+
+    int req_max = g_max_tokens;
+    int v = 0, ir = mt_json_get_int(j, "max_tokens", &v);
+    if(ir < 0){ mt_json_free(j); send_error(fd, 400, "max_tokens must be an integer"); free(req); return 0; }
+    if(ir > 0){
+        if(v <= 0 || v > 1000000){ mt_json_free(j); send_error(fd, 400, "invalid max_tokens"); free(req); return 0; }
+        if(v < req_max) req_max = v;
+    }
+    int stream = 0, br = mt_json_get_bool(j, "stream", &stream);
+    if(br < 0){ mt_json_free(j); send_error(fd, 400, "stream must be boolean"); free(req); return 0; }
+    mt_json_free(j);
+
+    int sfd = -1;
+    if(stream){
+        sfd = fd;
+        static const char SSE_HDR[] =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(fd, SSE_HDR, (int)strlen(SSE_HDR));
+    }
+
+    char *out = (char*)calloc(1, 1 << 16);
+    if(!out){ free(req); return -1; }
+    long t0 = now_ms();
+    int pn = 0;
+    int gn = gen_from_prompt(user, out, 1 << 16, req_max, &pn, sfd);
+    long t1 = now_ms();
+
+    char *esc = (char*)malloc(1 << 17);
+    char *resp = (char*)malloc(1 << 18);
+    if(!esc || !resp){ free(esc); free(resp); free(out); free(req); return -1; }
+    json_escape(out, esc, 1 << 17);
+    snprintf(resp, 1 << 18,
+             "{\"id\":\"chatcmpl-mt\",\"object\":\"chat.completion\",\"created\":%ld,"
+             "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
+             "\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},"
+             "\"finish_reason\":\"stop\"}],"
+             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
+             (long)time(NULL), esc, pn, gn > 0 ? gn : 0, pn + (gn > 0 ? gn : 0));
+    if(sfd > 0){
+        send_all(fd, "0\r\n\r\n", 5);
+    } else {
+        respond(fd, 200, "application/json", resp);
+    }
+    fprintf(stderr, "[http] %.0fms total\n", (double)(t1-t0));
+    free(resp); free(esc); free(out); free(req);
     return 0;
 }
 
@@ -489,22 +504,56 @@ static int handle_one(int fd){
 
 int main(int argc, char **argv){
     const char *model = NULL;
+    const char *host = "127.0.0.1";
     int port = 10250;
     int threads = 0;
     int kv_type = MT_KV_F16;
 
+    g_api_key = getenv("MT_HTTP_KEY");
+
     for(int i = 1; i < argc; i++){
         if(!strcmp(argv[i], "-m") && i+1 < argc) model = argv[++i];
-        else if(!strcmp(argv[i], "-port") && i+1 < argc) port = atoi(argv[++i]);
-        else if(!strcmp(argv[i], "-t") && i+1 < argc) threads = atoi(argv[++i]);
-        else if(!strcmp(argv[i], "-ctx") && i+1 < argc) g_ctx = atoi(argv[++i]);
-        else if(!strcmp(argv[i], "-n") && i+1 < argc) g_max_tokens = atoi(argv[++i]);
+        else if(!strcmp(argv[i], "-host") && i+1 < argc) host = argv[++i];
+        else if(!strcmp(argv[i], "-port") && i+1 < argc){
+            char *ep = NULL; errno = 0;
+            long v = strtol(argv[++i], &ep, 10);
+            if(errno || ep == argv[i] || *ep || v < 1 || v > 65535){
+                fprintf(stderr, "invalid -port (1..65535)\n"); return 2;
+            }
+            port = (int)v;
+        }
+        else if(!strcmp(argv[i], "-t") && i+1 < argc){
+            char *ep = NULL; errno = 0;
+            long v = strtol(argv[++i], &ep, 10);
+            if(errno || ep == argv[i] || *ep || v < 0 || v > 16){
+                fprintf(stderr, "invalid -t (0..16)\n"); return 2;
+            }
+            threads = (int)v;
+        }
+        else if(!strcmp(argv[i], "-ctx") && i+1 < argc){
+            char *ep = NULL; errno = 0;
+            long v = strtol(argv[++i], &ep, 10);
+            if(errno || ep == argv[i] || *ep || v < 8 || v > 65536){
+                fprintf(stderr, "invalid -ctx (8..65536)\n"); return 2;
+            }
+            g_ctx = (int)v;
+        }
+        else if(!strcmp(argv[i], "-n") && i+1 < argc){
+            char *ep = NULL; errno = 0;
+            long v = strtol(argv[++i], &ep, 10);
+            if(errno || ep == argv[i] || *ep || v < 1 || v > 8192){
+                fprintf(stderr, "invalid -n (1..8192)\n"); return 2;
+            }
+            g_max_tokens = (int)v;
+        }
         else if(!strcmp(argv[i], "-system") && i+1 < argc) g_sys = argv[++i];
+        else if(!strcmp(argv[i], "-key") && i+1 < argc) g_api_key = argv[++i];
         else if(!strcmp(argv[i], "-kv") && i+1 < argc){
             const char *v = argv[++i];
             if(!strcmp(v, "f32")) kv_type = MT_KV_F32;
             else if(!strcmp(v, "q8_0")) kv_type = MT_KV_Q8_0;
-            else kv_type = MT_KV_F16;
+            else if(!strcmp(v, "f16")) kv_type = MT_KV_F16;
+            else { fprintf(stderr, "invalid -kv (f16|q8_0|f32)\n"); return 2; }
         }
         else if(!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")){
             printf("\n\033[1;36mllm-smdx-http\033[0m  \033[2m-\033[0m  OpenAI-compatible inference server\n"
@@ -512,79 +561,101 @@ int main(int argc, char **argv){
                    "  \033[32mllm-smdx-http -m model.gguf [options]\033[0m\n"
                    "\n\033[1;35mOPTIONS\033[0m\n"
                    "  \033[1;33m-m\033[0m <path>        model file (.gguf)                 \033[2m[required]\033[0m\n"
+                   "  \033[1;33m-host\033[0m <addr>     bind address                       \033[2m[default 127.0.0.1]\033[0m\n"
                    "  \033[1;33m-port\033[0m <N>       listen port                        \033[2m[default 10250]\033[0m\n"
-                   "  \033[1;33m-ctx\033[0m <N>        context window, tokens             \033[2m[default 2048]\033[0m\n"
+                   "  \033[1;33m-ctx\033[0m <N>        context window, tokens             \033[2m[default 2048; max 65536]\033[0m\n"
                    "  \033[1;33m-t\033[0m <N>          CPU threads                        \033[2m[default auto]\033[0m\n"
-                   "  \033[1;33m-n\033[0m <N>          max new tokens per request         \033[2m[default 512]\033[0m\n"
+                   "  \033[1;33m-n\033[0m <N>          max new tokens per request         \033[2m[default 512; max 8192]\033[0m\n"
                    "  \033[1;33m-kv\033[0m <type>      KV cache: f16|q8_0|f32              \033[2m[default f16]\033[0m\n"
+                   "  \033[1;33m-key\033[0m <token>    require Bearer token or ?key=      \033[2m[default none]\033[0m\n"
                    "  \033[1;33m-system\033[0m <str>   custom system prompt\n"
                    "\n\033[1;35mENDPOINTS\033[0m\n"
-                   "  \033[1;33mGET\033[0m  /health\n"
+                   "  \033[1;33mGET\033[0m  /health, /v1/models\n"
                    "  \033[1;33mPOST\033[0m /v1/chat/completions   {\"messages\":[{\"role\":\"user\",\"content\":\"...\"}]}\n"
                    "  \033[1;33mPOST\033[0m /v1/completions        {\"prompt\":\"...\"}\n"
-                   "\n\033[1;35mEXAMPLE\033[0m\n"
-                   "  \033[32m./build/llm-smdx-http -m model.gguf -port 10250\033[0m\n"
-                   "  \033[32mcurl http://127.0.0.1:10250/health\033[0m\n"
                    "\n");
             return 0;
         }
+        else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
     }
-    if(!model){
-        fprintf(stderr, "usage: %s -m model.gguf [-port 10250] [-ctx 2048] [-t N] [-n N] [-kv f16|q8_0|f32]\n", argv[0]);
-        return 1;
+    if(!model){ fprintf(stderr, "usage: %s -m model.gguf [options]\n", argv[0]); return 1; }
+    if(strcmp(host, "127.0.0.1") != 0 && strcmp(host, "::1") != 0 &&
+       (!g_api_key || !g_api_key[0])){
+        fprintf(stderr, "refusing to bind %s without -key (use loopback or set a bearer key)\n", host);
+        return 2;
     }
-    if(g_ctx < 8){
-        fprintf(stderr, "-ctx must be >= 8 (got %d)\n", g_ctx);
-        return 1;
-    }
-    if(g_max_tokens < 0) g_max_tokens = 0;
-    if(g_max_tokens > 8192) g_max_tokens = 8192;
 
-    mt_forward_deq_cache_clear();       
+    mt_forward_deq_cache_clear();
     g_f = mt_gguf_open(model, 1);
     if(!g_f){ fprintf(stderr, "gguf open failed: %s\n", model); return 1; }
-    if(mt_cfg_read(g_f, &g_cfg) != 0){ fprintf(stderr, "cfg read failed\n"); return 1; }
+
+    char why[512];
+    if(mt_check_arch_supported(g_f, why, sizeof why) != 0){
+        fprintf(stderr, "unsupported model architecture:\n%s\n", why);
+        mt_gguf_close(g_f); g_f = NULL; return 1;
+    }
+    if(mt_cfg_read(g_f, &g_cfg) != 0){ fprintf(stderr, "cfg read failed\n"); mt_gguf_close(g_f); g_f = NULL; return 1; }
+
+    mt_family_detect(g_f, &g_cfg.info);
+    g_cfg.rope_type = g_cfg.info.rope_type;
+    g_cfg.tok_im_start = g_cfg.info.tok_im_start;
+    g_cfg.tok_im_end = g_cfg.info.tok_im_end;
 
     g_bpe = mt_bpe_load(g_f);
-    if(!g_bpe){ fprintf(stderr, "tokenizer init failed\n"); return 1; }
+    if(!g_bpe){ fprintf(stderr, "tokenizer init failed\n"); mt_gguf_close(g_f); g_f = NULL; return 1; }
+    g_cfg.tok_im_start = mt_bpe_find_special(g_bpe, "<|im_start|>");
+    g_cfg.tok_im_end   = mt_bpe_find_special(g_bpe, "<|im_end|>");
 
     if(threads > 0) mt_ref_set_threads(threads);
+
     g_kv = mt_kv_create_typed_map(g_cfg.n_layers, g_ctx, g_cfg.kv_dim, kv_type,
                                   g_cfg.is_recr);
     if(!g_kv){ fprintf(stderr, "kv alloc failed (ctx=%d)\n", g_ctx); return 1; }
+    if(g_cfg.is_hybrid){
+        int hk = g_cfg.ssm_d_state, nk = g_cfg.ssm_n_group;
+        int nv = g_cfg.ssm_dt_rank, hv = (nv > 0) ? g_cfg.ssm_d_inner / nv : hk;
+        int conv_dim = hk * nk * 2 + hv * nv;
+        if(mt_kv_init_gdn(g_kv, g_cfg.ssm_d_conv, conv_dim, nv, hv, hk) != 0){
+            fprintf(stderr, "gdn state alloc failed\n"); return 1;
+        }
+    }
 
     mt_sampler_init(&g_s);
     g_s.temperature = 0.7f;
     g_s.top_k = 40;
     g_s.top_p = 0.9f;
-
     signal(SIGPIPE, SIG_IGN);
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if(srv < 0){ perror("socket"); return 1; }
     int one = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+    setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(srv, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_ANY);
-    sa.sin_port = htons((unsigned short)port);
-    if(bind(srv, (struct sockaddr*)&sa, sizeof sa) != 0){
-        perror("bind"); close(srv); return 1;
+    sa.sin_port = htons((uint16_t)port);
+    if(inet_pton(AF_INET, host, &sa.sin_addr) != 1){
+        fprintf(stderr, "invalid -host address: %s\n", host); close(srv); return 2;
     }
-    if(listen(srv, 8) != 0){ perror("listen"); close(srv); return 1; }
+    if(bind(srv, (struct sockaddr*)&sa, sizeof sa) != 0){ perror("bind"); close(srv); return 1; }
+    if(listen(srv, 16) != 0){ perror("listen"); close(srv); return 1; }
 
     fprintf(stderr,
-            "[llm-smdx-http] listening on 0.0.0.0:%d  ctx=%d kv=%s max_tokens=%d\n"
+            "[llm-smdx-http] listening on %s:%d  ctx=%d kv=%s max_tokens=%d%s\n"
             "  POST /v1/chat/completions  {\"messages\":[{\"role\":\"user\",\"content\":\"...\"}]}\n"
             "  POST /v1/completions       {\"prompt\":\"...\"}\n"
-            "  GET  /health\n",
-            port, g_ctx,
-            kv_type==MT_KV_F32?"f32":(kv_type==MT_KV_Q8_0?"q8_0":"f16"), g_max_tokens);
+            "  GET  /health, /v1/models\n",
+            host, port, g_ctx,
+            kv_type==MT_KV_F32?"f32":(kv_type==MT_KV_Q8_0?"q8_0":"f16"), g_max_tokens,
+            (g_api_key && g_api_key[0]) ? "  auth=on" : "  auth=off");
 
     while(1){
         int fd = accept(srv, NULL, NULL);
-        if(fd < 0){ if(errno == EINTR) continue; break; }
+        if(fd < 0){ if(errno == EINTR) continue; if(errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
         handle_one(fd);
         close(fd);
     }

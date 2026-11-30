@@ -28,7 +28,12 @@ static char *read_str(const uint8_t *buf,uint64_t len,uint64_t *pos){
     memcpy(s,buf+*pos,n);s[n]=0;*pos+=n;return s;
 }
 
-static int read_val(const uint8_t *buf,uint64_t len,uint64_t *pos,uint32_t type,void **out){
+static void free_kv_value(uint32_t type, void *v);
+
+static int read_val_impl(const uint8_t *buf,uint64_t len,uint64_t *pos,uint32_t type,void **out,int depth){
+    if(depth > 64) return -1;
+    if(!out) return -1;
+    *out = NULL;
      
 
     #define MT_NEED(k) do{ if(*pos>=len || len-*pos<(uint64_t)(k)) return -1; }while(0)
@@ -49,17 +54,26 @@ static int read_val(const uint8_t *buf,uint64_t len,uint64_t *pos,uint32_t type,
         if(*pos+12>len)return -1;
         uint32_t et=rd_u32(buf+*pos);*pos+=4;
         uint64_t cnt=rd_u64(buf+*pos);*pos+=8;
-        if(cnt>len-*pos)return -1;           
+        if(cnt > (1ULL << 20) || cnt > len-*pos) return -1;
+        uint64_t min_elem = 1;
+        if(et == MT_GGUF_TYPE_STRING) min_elem = 8;
+        else if(et == MT_GGUF_TYPE_ARRAY) min_elem = 12;
+        else if(et == MT_GGUF_TYPE_UINT16 || et == MT_GGUF_TYPE_INT16) min_elem = 2;
+        else if(et == MT_GGUF_TYPE_UINT32 || et == MT_GGUF_TYPE_INT32 ||
+                et == MT_GGUF_TYPE_FLOAT32) min_elem = 4;
+        else if(et == MT_GGUF_TYPE_UINT64 || et == MT_GGUF_TYPE_INT64 ||
+                et == MT_GGUF_TYPE_FLOAT64) min_elem = 8;
+        if(min_elem && cnt > (len-*pos) / min_elem) return -1;
         void **items=calloc(cnt?cnt:1,sizeof(void*));
         if(!items)return -1;
         for(uint64_t i=0;i<cnt;i++){
-            if(read_val(buf,len,pos,et,&items[i])!=0){
+            if(read_val_impl(buf,len,pos,et,&items[i],depth+1)!=0){
                 for(uint64_t j=0;j<i;j++)free(items[j]);
                 free(items);return -1;
             }
         }
         mt_gguf_array *arr = calloc(1, sizeof(mt_gguf_array));
-        if(!arr){ free(items); return -1; }
+        if(!arr){ for(uint64_t j=0;j<cnt;j++) free_kv_value(et, items[j]); free(items); return -1; }
         arr->type = et;
         arr->count = cnt;
         arr->items = items;
@@ -71,8 +85,14 @@ static int read_val(const uint8_t *buf,uint64_t len,uint64_t *pos,uint32_t type,
     #undef MT_NEED
 }
 
+static int read_val(const uint8_t *buf,uint64_t len,uint64_t *pos,uint32_t type,void **out){
+    return read_val_impl(buf,len,pos,type,out,0);
+}
+
  
 mt_gguf_file *mt_mtmd_open(const char *path, int prefer_mmap);
+
+static uint64_t mt_tensor_bytes(const mt_gguf_tensor_info *ti);
 
 static int mt_build_name_idx(mt_gguf_file *f);    
 
@@ -90,7 +110,10 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
         }
     }
     int fd=open(path,O_RDONLY); if(fd<0){perror("open");return NULL;}
-    struct stat st; if(fstat(fd,&st)!=0){close(fd);return NULL;}
+    struct stat st;
+    if(fstat(fd,&st)!=0 || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX){
+        close(fd); return NULL;
+    }
     uint64_t file_size=(uint64_t)st.st_size;
     uint8_t *base=NULL; int mmap_ok=0;
 
@@ -121,6 +144,7 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
 
     mt_gguf_file *f=calloc(1,sizeof(*f));
     if(!f){ free(base); close(fd); return NULL; }
+    f->fd=-1;
     f->fd=fd;f->file_size=file_size;f->use_mmap=mmap_ok;
     f->map_base=base;f->map_len=file_size;
 
@@ -137,14 +161,17 @@ fail:
 
  
 
+int mt_gguf_validate_tensor_layout(mt_gguf_file *f);
+
 int mt_gguf_parse_header(const uint8_t *base, uint64_t file_size, mt_gguf_file *f){
     if(file_size<24||rd_u32(base)!=MT_GGUF_MAGIC)return -1;
     f->version=rd_u32(base+4);
     f->tensor_count=rd_u64(base+8);
     f->kv_count=rd_u64(base+16);
-     
-
+    if(f->version < 2 || f->version > 3) return -1;
     if(f->tensor_count > (1ULL << 20) || f->kv_count > (1ULL << 20)) return -1;
+    uint64_t remain = file_size - 24;
+    if(f->kv_count > remain / 13 + 1 || f->tensor_count > remain / 24 + 1) return -1;
     uint64_t pos=24;
 
     f->kvs=calloc(f->kv_count?f->kv_count:1,sizeof(mt_gguf_kv));
@@ -164,7 +191,7 @@ int mt_gguf_parse_header(const uint8_t *base, uint64_t file_size, mt_gguf_file *
         char *name=read_str(base,file_size,&pos);
         if(!name||pos+4>file_size){free(name);return -1;}
         uint32_t nd=rd_u32(base+pos);pos+=4;
-        if(nd>4||pos+nd*8+12>file_size){free(name);return -1;}
+        if(nd==0 || nd>4 || pos > file_size || (file_size-pos) < (uint64_t)nd*8+12){free(name);return -1;}
         f->tensors[i].name=name;f->tensors[i].n_dims=nd;
         for(uint32_t d=0;d<nd;d++){f->tensors[i].dims[d]=rd_u64(base+pos);pos+=8;}
         f->tensors[i].type=rd_u32(base+pos);pos+=4;
@@ -173,6 +200,7 @@ int mt_gguf_parse_header(const uint8_t *base, uint64_t file_size, mt_gguf_file *
 
     f->data_section_offset=align_up(pos,MT_TENSOR_ALIGNMENT);
     if(f->data_section_offset>file_size)return -1;
+    if(f->file_size >= f->data_section_offset && mt_gguf_validate_tensor_layout(f) != 0) return -1;
     return 0;
 }
 
@@ -221,6 +249,7 @@ void mt_gguf_close(mt_gguf_file *f){
 
  
 static uint64_t mt_tensor_bytes(const mt_gguf_tensor_info *ti){
+    if(!ti || ti->n_dims == 0 || ti->n_dims > 4) return 0;
     uint64_t n = 1;
     for(uint32_t i = 0; i < ti->n_dims && i < 4; i++){
         if(ti->dims[i] == 0) return 0;
@@ -230,7 +259,44 @@ static uint64_t mt_tensor_bytes(const mt_gguf_tensor_info *ti){
     int blck = mt_type_blck(ti->type), tsz = mt_type_size(ti->type);
     if(blck <= 0 || tsz <= 0) return 0;
     if(n % (uint64_t)blck != 0) return 0;
-    return (n / (uint64_t)blck) * (uint64_t)tsz;
+    uint64_t blocks = n / (uint64_t)blck;
+    if(blocks > UINT64_MAX / (uint64_t)tsz) return 0;
+    return blocks * (uint64_t)tsz;
+}
+
+typedef struct { uint64_t off, end; } mt_span;
+static int span_cmp(const void *a, const void *b){
+    const mt_span *x = (const mt_span*)a, *y = (const mt_span*)b;
+    return x->off < y->off ? -1 : (x->off > y->off ? 1 : 0);
+}
+
+int mt_gguf_validate_tensor_layout(mt_gguf_file *f){
+    if(!f) return -1;
+    uint64_t data_size = f->file_size - f->data_section_offset;
+    if(f->tensor_count == 0) return 0;
+    mt_span *spans = (mt_span*)malloc((size_t)f->tensor_count * sizeof(*spans));
+    if(!spans) return -1;
+    for(uint64_t i = 0; i < f->tensor_count; i++){
+        mt_gguf_tensor_info *t = &f->tensors[i];
+        uint64_t bytes = mt_tensor_bytes(t);
+        if(bytes == 0 || (t->offset % MT_TENSOR_ALIGNMENT) != 0){
+            free(spans); return -1;
+        }
+        if(t->offset > data_size || bytes > data_size - t->offset){
+            free(spans); return -1;
+        }
+        spans[i].off = t->offset;
+        spans[i].end = t->offset + bytes;
+    }
+    qsort(spans, (size_t)f->tensor_count, sizeof(*spans), span_cmp);
+    for(uint64_t i = 1; i < f->tensor_count; i++){
+        if(spans[i].off < spans[i-1].end &&
+           !(spans[i].off == spans[i-1].off && spans[i].end == spans[i-1].end)){
+            free(spans); return -1;
+        }
+    }
+    free(spans);
+    return 0;
 }
 
 const uint8_t *mt_gguf_tensor_data(mt_gguf_file *f,const mt_gguf_tensor_info *ti){

@@ -16,6 +16,7 @@ int  mt_zip_stream_end(mt_zip_writer *z);
 
 uint64_t mt_zip_tell(mt_zip_writer *z);
 int  mt_zip_end(mt_zip_writer *z);
+void mt_zip_discard(mt_zip_writer *z);
 
  
 typedef struct {
@@ -25,6 +26,7 @@ typedef struct {
     uint64_t csize;
     uint64_t usize;
     uint32_t method;
+    uint32_t crc;
     int      valid;         
 } mt_zip_entry;
 

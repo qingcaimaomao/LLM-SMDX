@@ -4,6 +4,9 @@
 #include "mt_log.h"
 
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -18,13 +21,20 @@ static void w64(uint8_t *p, uint64_t v){ w32(p,(uint32_t)v); w32(p+4,(uint32_t)(
 static uint64_t r64(const uint8_t *p){ return (uint64_t)r32(p)|((uint64_t)r32(p+4)<<32); }
 
 long mt_mtml_nbytes(uint32_t type, uint32_t ndim, const uint32_t ne[4]){
-     
     int blk = mt_type_blck(type);
     int tsz = mt_type_size(type);
-    if(blk <= 0 || tsz <= 0) return -1;
+    if(blk <= 0 || tsz <= 0 || ndim == 0 || ndim > 4) return -1;
+    if(ne[0] == 0 || (uint32_t)blk > ne[0] || (ne[0] % (uint32_t)blk) != 0) return -1;
     uint64_t total = (uint64_t)ne[0] / (uint64_t)blk;
-    for(uint32_t d = 1; d < ndim && d < 4; d++) total *= ne[d];
-    return (long)(total * (uint64_t)tsz);
+    for(uint32_t d = 1; d < ndim; d++){
+        if(ne[d] == 0) return -1;
+        if(total > UINT64_MAX / (uint64_t)ne[d]) return -1;
+        total *= ne[d];
+    }
+    if(total > UINT64_MAX / (uint64_t)tsz) return -1;
+    uint64_t bytes = total * (uint64_t)tsz;
+    if(bytes > (uint64_t)LONG_MAX) return -1;
+    return (long)bytes;
 }
 
  
@@ -60,9 +70,19 @@ static uint8_t *build_mtmk(mt_gguf_file *f, size_t *out_len){
     kv_str_array(f, "tokenizer.ggml.merges", &merges, &nm);
 
      
+    if(nt > UINT32_MAX || nm > UINT32_MAX) return NULL;
     size_t cap = 64;
-    for(uint64_t i = 0; i < nt; i++) cap += 4 + (toks[i] ? strlen(toks[i]) : 0);
-    for(uint64_t i = 0; i < nm; i++) cap += 4 + (merges[i] ? strlen(merges[i]) : 0);
+    for(uint64_t i = 0; i < nt; i++){
+        size_t L = toks[i] ? strlen(toks[i]) : 0;
+        if(L > SIZE_MAX - cap - 4) return NULL;
+        cap += 4 + L;
+    }
+    for(uint64_t i = 0; i < nm; i++){
+        size_t L = merges[i] ? strlen(merges[i]) : 0;
+        if(L > SIZE_MAX - cap - 4) return NULL;
+        cap += 4 + L;
+    }
+    if(cap > SIZE_MAX - 64) return NULL;
     cap += 64;
 
     uint8_t *b = (uint8_t*)malloc(cap);
@@ -138,6 +158,87 @@ static uint8_t *build_mtmv(mt_gguf_file *f, size_t *out_len){
 }
 
  
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+    int    err;
+} mt_json_buf;
+
+static int mjb_reserve(mt_json_buf *b, size_t extra){
+    if(b->err) return -1;
+    if(extra > SIZE_MAX - b->len - 1){ b->err = 1; return -1; }
+    size_t need = b->len + extra + 1;
+    if(need <= b->cap) return 0;
+    size_t cap = b->cap ? b->cap : 256;
+    while(cap < need){
+        if(cap > SIZE_MAX / 2){ cap = need; break; }
+        cap *= 2;
+    }
+    char *p = (char*)realloc(b->data, cap);
+    if(!p){ b->err = 1; return -1; }
+    b->data = p;
+    b->cap = cap;
+    return 0;
+}
+
+static int mjb_putc(mt_json_buf *b, char c){
+    if(mjb_reserve(b, 1) != 0) return -1;
+    b->data[b->len++] = c;
+    b->data[b->len] = 0;
+    return 0;
+}
+
+static int mjb_puts(mt_json_buf *b, const char *s){
+    size_t n = strlen(s);
+    if(mjb_reserve(b, n) != 0) return -1;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = 0;
+    return 0;
+}
+
+static int mjb_printf(mt_json_buf *b, const char *fmt, ...){
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if(n < 0){ va_end(ap2); b->err = 1; return -1; }
+    if(mjb_reserve(b, (size_t)n) != 0){ va_end(ap2); return -1; }
+    int wrote = vsnprintf(b->data + b->len, b->cap - b->len, fmt, ap2);
+    va_end(ap2);
+    if(wrote != n){ b->err = 1; return -1; }
+    b->len += (size_t)n;
+    return 0;
+}
+
+static int mjb_json_string(mt_json_buf *b, const char *s){
+    if(!s) s = "";
+    if(mjb_putc(b, '"') != 0) return -1;
+    for(const unsigned char *p = (const unsigned char*)s; *p; p++){
+        switch(*p){
+            case '"':  if(mjb_puts(b, "\\\"") != 0) return -1; break;
+            case '\\': if(mjb_puts(b, "\\\\") != 0) return -1; break;
+            case '\b': if(mjb_puts(b, "\\b") != 0) return -1; break;
+            case '\f': if(mjb_puts(b, "\\f") != 0) return -1; break;
+            case '\n': if(mjb_puts(b, "\\n") != 0) return -1; break;
+            case '\r': if(mjb_puts(b, "\\r") != 0) return -1; break;
+            case '\t': if(mjb_puts(b, "\\t") != 0) return -1; break;
+            default:
+                if(*p < 0x20){
+                    char tmp[8];
+                    snprintf(tmp, sizeof tmp, "\\u%04x", (unsigned)*p);
+                    if(mjb_puts(b, tmp) != 0) return -1;
+                } else {
+                    if(mjb_putc(b, (char)*p) != 0) return -1;
+                }
+                break;
+        }
+    }
+    return mjb_putc(b, '"');
+}
+
 static char *build_config_json(mt_gguf_file *f, size_t *out_len){
     const char *arch = "unknown";
     mt_gguf_kv *ka = mt_gguf_find_kv(f, "general.architecture");
@@ -146,68 +247,74 @@ static char *build_config_json(mt_gguf_file *f, size_t *out_len){
     mt_gguf_kv *kn = mt_gguf_find_kv(f, "general.name");
     if(kn && kn->type == MT_GGUF_TYPE_STRING) name_c = (const char*)kn->value;
 
+    mt_json_buf b = {0};
     char key[128]; uint32_t v = 0;
-    char buf[2048];
-    int p = 0;
-    p += snprintf(buf + p, sizeof buf - p,
-        "{\n"
-        "  \"format\": \"mtmd\",\n"
-        "  \"format_version\": %d,\n"
-        "  \"arch\": \"%s\",\n"
-        "  \"name\": \"%s\",\n",
-        MTMD_VERSION, arch, name_c);
+    float fv = 0;
+    const char **toks = NULL; uint64_t nt = 0;
+
+    if(mjb_puts(&b, "{\n  \"format\": \"mtmd\",\n  \"format_version\": ") != 0 ||
+       mjb_printf(&b, "%d", MTMD_VERSION) != 0 ||
+       mjb_puts(&b, ",\n  \"arch\": ") != 0 || mjb_json_string(&b, arch) != 0 ||
+       mjb_puts(&b, ",\n  \"name\": ") != 0 || mjb_json_string(&b, name_c) != 0 ||
+       mjb_puts(&b, ",\n") != 0) goto fail;
+
     #define PUT_U(suffix, disp) \
-        snprintf(key,sizeof key,"%s.%s",arch,suffix); \
-        if(kv_u32(f,key,&v)==0) p += snprintf(buf+p, sizeof buf - p, "  \"%s\": %u,\n", disp, v); else \
-                                p += snprintf(buf+p, sizeof buf - p, "  \"%s\": null,\n", disp);
+        do{ \
+            snprintf(key,sizeof key,"%s.%s",arch,suffix); \
+            if(mjb_printf(&b, "  \"%s\": ", disp) != 0) goto fail; \
+            if(kv_u32(f,key,&v)==0){ if(mjb_printf(&b, "%u", v) != 0) goto fail; } \
+            else { if(mjb_puts(&b, "null") != 0) goto fail; } \
+            if(mjb_puts(&b, ",\n") != 0) goto fail; \
+        }while(0);
     PUT_U("block_count", "n_layers")
     PUT_U("embedding_length", "n_embd")
     PUT_U("attention.head_count", "n_heads")
     PUT_U("attention.head_count_kv", "n_kv_heads")
     PUT_U("feed_forward_length", "n_ff")
     #undef PUT_U
-    float fv = 0;
+
     snprintf(key,sizeof key,"%s.attention.layer_norm_rms_epsilon",arch);
-    if(kv_f32(f,key,&fv)==0) p += snprintf(buf+p, sizeof buf - p, "  \"rms_eps\": %.8g,\n", fv);
+    if(kv_f32(f,key,&fv)==0){
+        if(mjb_printf(&b, "  \"rms_eps\": %.8g,\n", fv) != 0) goto fail;
+    }
     snprintf(key,sizeof key,"%s.rope.freq_base",arch);
-    if(kv_f32(f,key,&fv)==0) p += snprintf(buf+p, sizeof buf - p, "  \"rope_theta\": %.8g,\n", fv);
-    const char **toks = NULL; uint64_t nt = 0;
+    if(kv_f32(f,key,&fv)==0){
+        if(mjb_printf(&b, "  \"rope_theta\": %.8g,\n", fv) != 0) goto fail;
+    }
     kv_str_array(f, "tokenizer.ggml.tokens", &toks, &nt);
-    p += snprintf(buf + p, sizeof buf - p, "  \"vocab_size\": %llu\n}\n", (unsigned long long)nt);
-    *out_len = (size_t)p;
-    char *out = (char*)malloc((size_t)p + 1);
-    memcpy(out, buf, (size_t)p + 1);
-    return out;
+    if(mjb_printf(&b, "  \"vocab_size\": %llu\n}\n", (unsigned long long)nt) != 0) goto fail;
+    if(b.err) goto fail;
+    *out_len = b.len;
+    return b.data;
+
+fail:
+    free(b.data);
+    return NULL;
 }
 
 static char *build_mtmd_json(mt_gguf_file *f, const char *src, size_t *out_len,
                              long wbytes, int ntensors){
-    char buf[1024];
-    int p = snprintf(buf, sizeof buf,
-        "{\n"
-        "  \"format\": \"mtmd\",\n"
-        "  \"version\": %d,\n"
-        "  \"container\": \"zip (stored)\",\n"
-        "  \"source\": \"%s\",\n"
-        "  \"quant\": \"%s\",\n"
-        "  \"tensors\": %d,\n"
-        "  \"weight_bytes\": %ld,\n"
-        "  \"members\": [\n"
-        "    \"config.json\",\n"
-        "    \"model.mtml\",\n"
-        "    \"visuals.mtmv\",\n"
-        "    \"vocab.mtmk\",\n"
-        "    \"meta.mtb\"\n"
-        "  ],\n"
-        "  \"notes\": \"block layout follows GGUF quant types; see meta.mtb\",\n"
-        "  \"created\": \"llm-smdx-mtmd\"\n"
-        "}\n",
-        MTMD_VERSION, src, "k-quant / gguf", ntensors, wbytes);
-    *out_len = (size_t)p;
-    char *out = (char*)malloc((size_t)p + 1);
-    memcpy(out, buf, (size_t)p + 1);
+    mt_json_buf b = {0};
+    if(mjb_puts(&b, "{\n  \"format\": \"mtmd\",\n  \"version\": ") != 0 ||
+       mjb_printf(&b, "%d", MTMD_VERSION) != 0 ||
+       mjb_puts(&b, ",\n  \"container\": \"zip (stored)\",\n  \"source\": ") != 0 ||
+       mjb_json_string(&b, src) != 0 ||
+       mjb_puts(&b, ",\n  \"quant\": \"k-quant / gguf\",\n  \"tensors\": ") != 0 ||
+       mjb_printf(&b, "%d", ntensors) != 0 ||
+       mjb_puts(&b, ",\n  \"weight_bytes\": ") != 0 ||
+       mjb_printf(&b, "%ld", wbytes) != 0 ||
+       mjb_puts(&b, ",\n  \"members\": [\n    \"config.json\",\n    \"model.mtml\",\n"
+                    "    \"visuals.mtmv\",\n    \"vocab.mtmk\",\n    \"meta.mtb\"\n  ],\n"
+                    "  \"notes\": \"block layout follows GGUF quant types; see meta.mtb\",\n"
+                    "  \"created\": \"llm-smdx-mtmd\"\n}\n") != 0) goto fail;
+    if(b.err) goto fail;
+    *out_len = b.len;
     (void)f;
-    return out;
+    return b.data;
+
+fail:
+    free(b.data);
+    return NULL;
 }
 
 /* 我觉得.mtmd格式是最烂的东西 */
@@ -221,19 +328,45 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
             (unsigned long long)f->tensor_count);
 
      
+    if(f->tensor_count == 0 || f->tensor_count > (uint64_t)INT_MAX){
+        mt_log_emit("[mtmd] invalid tensor count\n");
+        mt_gguf_close(f); return -1;
+    }
     int n = (int)f->tensor_count;
     mtml_entry *ent = (mtml_entry*)calloc((size_t)n, sizeof(mtml_entry));
     if(!ent){ mt_gguf_close(f); return -1; }
     long total = 0;
+    /* 咯咯咯，咯咯哒，咯咯哒！
+       滚开你这只死鸡 */
     for(int i = 0; i < n; i++){
         mt_gguf_tensor_info *ti = &f->tensors[i];
-        snprintf(ent[i].name, 64, "%s", ti->name ? ti->name : "");
+        const char *tn = ti->name ? ti->name : "";
+        if(strlen(tn) >= sizeof(ent[i].name)){
+            mt_log_emit("[mtmd] tensor name too long: %.32s...\n", tn);
+            free(ent); mt_gguf_close(f); return -1;
+        }
+        snprintf(ent[i].name, sizeof(ent[i].name), "%s", tn);
+        if(ti->n_dims == 0 || ti->n_dims > 4){
+            mt_log_emit("[mtmd] bad tensor dims: %s\n", tn);
+            free(ent); mt_gguf_close(f); return -1;
+        }
+        for(int d = 0; d < 4; d++){
+            uint64_t dim = (d < (int)ti->n_dims) ? ti->dims[d] : 1;
+            if(dim == 0 || dim > UINT32_MAX){
+                mt_log_emit("[mtmd] tensor dim out of range: %s\n", tn);
+                free(ent); mt_gguf_close(f); return -1;
+            }
+            ent[i].ne[d] = (uint32_t)dim;
+        }
         ent[i].type = ti->type;
         ent[i].ndim = ti->n_dims;
-        for(int d = 0; d < 4; d++) ent[i].ne[d] = (d < (int)ti->n_dims) ? (uint32_t)ti->dims[d] : 1;
         long nb = mt_mtml_nbytes(ti->type, ti->n_dims, ent[i].ne);
         if(nb <= 0){
             mt_log_emit("[mtmd] unsupported tensor type %u for %s\n", ti->type, ti->name);
+            free(ent); mt_gguf_close(f); return -1;
+        }
+        if(nb > LONG_MAX - total){
+            mt_log_emit("[mtmd] tensor total too large\n");
             free(ent); mt_gguf_close(f); return -1;
         }
         ent[i].nbytes = (uint64_t)nb;
@@ -247,19 +380,27 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
     uint8_t *mv  = build_mtmv(f, &mv_len);
     char    *cfg = build_config_json(f, &cfg_len);
     char    *mj  = build_mtmd_json(f, gguf_path, &mj_len, total, n);
+    if(f->data_section_offset == 0 || f->data_section_offset > (uint64_t)SIZE_MAX ||
+       !f->map_base || f->data_section_offset > f->file_size){
+        free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
+    }
     uint8_t *meta = (uint8_t*)malloc((size_t)f->data_section_offset);
     if(!mv || !cfg || !mj || !meta){
-        free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
+        free(mk); free(mv); free(cfg); free(mj); free(meta); free(ent); mt_gguf_close(f); return -1;
     }
     memcpy(meta, f->map_base, (size_t)f->data_section_offset);
     meta_len = (size_t)f->data_section_offset;
 
      
     size_t hdr_len = MTML_DATA_ALIGN;
+    if((size_t)n > (SIZE_MAX - 4096 - 64) / MTML_DIR_ENTRY){
+        mt_log_emit("[mtmd] directory too large\n");
+        free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
+    }
     size_t dir_bytes = (size_t)n * MTML_DIR_ENTRY;
     if(hdr_len < 64 + dir_bytes) hdr_len = 64 + dir_bytes + 4096;
     uint8_t *mtml = (uint8_t*)calloc(1, hdr_len);
-    if(!mtml){ fprintf(stderr,"[mtmd] oom\n"); return -1; }
+    if(!mtml){ fprintf(stderr,"[mtmd] oom\n"); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1; }
     memcpy(mtml, "MTML", 4);
     w32(mtml + 4, MTMD_VERSION);
     w32(mtml + 8, (uint32_t)n);
@@ -279,7 +420,7 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
 
      
     mt_zip_writer *z = mt_zip_begin(out_path);
-    if(!z){ fprintf(stderr,"[mtmd] cannot create %s\n", out_path); return -1; }
+    if(!z){ fprintf(stderr,"[mtmd] cannot create %s\n", out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1; }
 
      
     if(mt_zip_add(z, "mtmd.json", mj, mj_len) != 0 ||
@@ -287,12 +428,14 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
        mt_zip_add(z, "vocab.mtmk", mk, mk_len) != 0 ||
        mt_zip_add(z, "visuals.mtmv", mv, mv_len) != 0 ||
        mt_zip_add(z, "meta.mtb", meta, meta_len) != 0){
-        mt_log_emit("[mtmd] zip member write fail\n"); return -1;
+        mt_log_emit("[mtmd] zip member write fail\n");
+        mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
     }
 
      
 
-    uint64_t mtml_start = mt_zip_tell(z) + 30 + strlen("model.mtml");
+    /* stream local header: 30 + name + 20-byte ZIP64 extra field */
+    uint64_t mtml_start = mt_zip_tell(z) + 30 + strlen("model.mtml") + 20;
     uint64_t my_data_off = (uint64_t)hdr_len;
     while(((mtml_start + my_data_off) % 32) != 0) my_data_off++;
     w64(mtml + 24, my_data_off);
@@ -300,7 +443,7 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
          
         size_t nh = (size_t)my_data_off;
         uint8_t *nm2 = (uint8_t*)calloc(1, nh);
-        if(!nm2){ mt_log_emit("[mtmd] header realloc fail\n"); return -1; }
+        if(!nm2){ mt_log_emit("[mtmd] header realloc fail\n"); mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1; }
         memcpy(nm2, mtml, (size_t)hdr_len);
         free(mtml); mtml = nm2; hdr_len = nh;
         w64(mtml + 24, my_data_off);
@@ -309,10 +452,12 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
      
 
     if(mt_zip_stream_begin(z, "model.mtml", (uint64_t)hdr_len + (uint64_t)total) != 0){
-        mt_log_emit("[mtmd] stream begin fail\n"); return -1;
+        mt_log_emit("[mtmd] stream begin fail\n");
+        mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
     }
     if(mt_zip_stream_write(z, mtml, hdr_len) != 0){
-        mt_log_emit("[mtmd] stream header write fail\n"); return -1;
+        mt_log_emit("[mtmd] stream header write fail\n");
+        mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
     }
     for(int i = 0; i < n; i++){
         mt_gguf_tensor_info *ti = &f->tensors[i];
@@ -321,19 +466,21 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
            ti->offset > f->file_size - dbase ||
            ent[i].nbytes > f->file_size - dbase - ti->offset){
             mt_log_emit("[mtmd] tensor out of range: %s\n", ti->name);
-            return -1;
+            mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
         }
         const uint8_t *src = f->data_base + ti->offset;    
         if(mt_zip_stream_write(z, src, (size_t)ent[i].nbytes) != 0){
             mt_log_emit("[mtmd] tensor copy fail: %s\n", ti->name);
-            return -1;
+            mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
         }
     }
     if(mt_zip_stream_end(z) != 0){
-        mt_log_emit("[mtmd] stream end fail\n"); return -1;
+        mt_log_emit("[mtmd] stream end fail\n");
+        mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
     }
     if(mt_zip_end(z) != 0){
-        mt_log_emit("[mtmd] zip end fail\n"); return -1;
+        mt_log_emit("[mtmd] zip end fail\n");
+        remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
     }
 
     struct stat st; stat(out_path, &st);
@@ -415,6 +562,7 @@ mt_gguf_file *mt_mtmd_open(const char *path, int prefer_mmap){
 
     mt_gguf_file *f = (mt_gguf_file*)calloc(1, sizeof(*f));
     if(!f){ free(meta); mt_zip_close(z); return NULL; }
+    f->fd = -1;
     if(mt_gguf_parse_header(meta, (uint64_t)meta_len, f) != 0){
         mt_log_emit("[mtmd] meta.mtb parse failed\n");
         free(meta); free(f); mt_zip_close(z); return NULL;
@@ -426,7 +574,10 @@ mt_gguf_file *mt_mtmd_open(const char *path, int prefer_mmap){
      
     int fd = open(path, O_RDONLY);
     if(fd < 0){ mt_gguf_close(f); mt_zip_close(z); return NULL; }
-    struct stat st; fstat(fd, &st);
+    struct stat st;
+    if(fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX){
+        close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
+    }
     uint64_t fsz = (uint64_t)st.st_size;
     uint8_t *base = NULL; int mm_ok = 0;
     if(prefer_mmap){
@@ -479,6 +630,13 @@ mt_gguf_file *mt_mtmd_open(const char *path, int prefer_mmap){
     }
     if(g_mt_verbose)
         mt_log_emit("[mtmd] dir entry = %d bytes (n=%u, doff=%llu)\n", ent, n, (unsigned long long)doff);
+    if(doff < 64 + (uint64_t)n * (uint64_t)ent ||
+       ml_abs > fsz || doff > fsz - ml_abs){
+        mt_log_emit("[mtmd] model.mtml data offset out of range (doff=%llu, n=%u, ent=%d)\n",
+                    (unsigned long long)doff, n, ent);
+        if(mm_ok) munmap(base, fsz); else free(base);
+        close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
+    }
     if((uint64_t)n * (uint64_t)ent + 64 > ml_len){
         mt_log_emit("[mtmd] tensor dir overruns model.mtml (n=%u, ent=%d)\n", n, ent);
         if(mm_ok) munmap(base, fsz); else free(base);
@@ -519,8 +677,14 @@ mt_gguf_file *mt_mtmd_open(const char *path, int prefer_mmap){
     f->map_base = base;
     f->map_len = fsz;
     f->use_mmap = mm_ok;
+    if(doff > UINT64_MAX - ml_abs){ mt_gguf_close(f); mt_zip_close(z); return NULL; }
     f->data_section_offset = ml_abs + doff;
+    if(f->data_section_offset > fsz){ mt_gguf_close(f); mt_zip_close(z); return NULL; }
     f->data_base = base + f->data_section_offset;
+    if(mt_gguf_validate_tensor_layout(f) != 0){
+        mt_log_emit("[mtmd] tensor layout invalid\n");
+        mt_gguf_close(f); mt_zip_close(z); return NULL;
+    }
 
     mt_zip_close(z);
     if(g_mt_verbose)

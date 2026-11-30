@@ -50,7 +50,8 @@ GPU NPU and malicious-input fuzzing are still being expanded
 
 - Lightweight
 - Low disk usage
-- CPU build executables use only about 2.3MB excluding model files
+- CPU build executables use only about 2.6MB excluding model files
+- ZIP64 support; a single `.mtmd` can exceed 4GB
 - No Python or PyTorch runtime dependency
 - CPU backend by default
 - Optional Vulkan 1.1 compute shader backend
@@ -141,7 +142,7 @@ Test setup
 - Temperature 0
 
 - OPPO R15 standard edition / Helio P60 / 4 cores / 6GB RAM / no GPU / 8.52 tok/s
-- x86_64 cloud host / Intel Xeon Platinum 8457C / 2 vCPU / 4GB RAM / no GPU / 10.33 tok/s
+- x86_64 cloud host / Intel Xeon 6986P-C / 2 vCPU / 4GB RAM / no GPU / 8.50 tok/s
 
 ## Layout
 
@@ -152,10 +153,11 @@ Test setup
 
 ## Security
 
-`llm-smdx-http` listens on `0.0.0.0` by default
-No built-in authentication
-Use it only on localhost or a trusted LAN
-Public deployment requires a reverse proxy with authentication
+`llm-smdx-http` listens on `127.0.0.1` by default
+Use `-host <addr>` to change the bind address
+Optional Bearer authentication: `-key <token>` or `MT_HTTP_KEY`
+Refuses to start on a non-loopback address without a key
+Public deployment should still use a reverse proxy with TLS
 
 ## Contact
 

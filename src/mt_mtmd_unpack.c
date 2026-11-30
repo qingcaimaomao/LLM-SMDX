@@ -44,7 +44,8 @@ typedef struct {
 } gtens;
 
  
-static long skip_value(const uint8_t *b, long pos, long len, uint32_t type){
+static long skip_value_impl(const uint8_t *b, long pos, long len, uint32_t type, int depth){
+    if(depth > 64 || pos < 0 || len < 0 || pos > len) return -1;
     switch(type){
         case 0: case 1: case 7:   return pos+1 <= len ? pos+1 : -1;
         case 2: case 3:           return pos+2 <= len ? pos+2 : -1;
@@ -53,16 +54,17 @@ static long skip_value(const uint8_t *b, long pos, long len, uint32_t type){
         case 8: {                  
             if(pos+8 > len) return -1;
             uint64_t sl = r64(b+pos);
-            if(pos+8+(long)sl > len) return -1;
+            if(sl > (uint64_t)(len - pos - 8)) return -1;
             return pos+8+(long)sl;
         }
         case 9: {                  
             if(pos+12 > len) return -1;
             uint32_t et = r32(b+pos);
             uint64_t n  = r64(b+pos+4);
+            if(n > (1ULL << 20) || n > (uint64_t)(len - pos - 12)) return -1;
             long p = pos+12;
             for(uint64_t i=0;i<n;i++){
-                p = skip_value(b, p, len, et);
+                p = skip_value_impl(b, p, len, et, depth+1);
                 if(p < 0) return -1;
             }
             return p;
@@ -71,12 +73,18 @@ static long skip_value(const uint8_t *b, long pos, long len, uint32_t type){
     }
 }
 
+static long skip_value(const uint8_t *b, long pos, long len, uint32_t type){
+    return skip_value_impl(b, pos, len, type, 0);
+}
+
  
 static int parse_gguf_meta(const uint8_t *b, long len, gtens **out, int *out_n){
     if(len < 24 || memcmp(b, "GGUF", 4) != 0){ fprintf(stderr, MT_E "error: " MT_R "meta.mtb is not GGUF\n"); return -1; }
     uint32_t ver = r32(b+4);
     if(ver < 2 || ver > 3){ fprintf(stderr, MT_E "error: " MT_R "unsupported GGUF version %u\n", ver); return -1; }
     uint64_t nt = r64(b+8), nkv = r64(b+16);
+    if(nt > (1ULL << 20) || nkv > (1ULL << 20)) return -1;
+    if(nt > (uint64_t)(len - 24) / 24 + 1 || nkv > (uint64_t)(len - 24) / 13 + 1) return -1;
     long pos = 24;
     for(uint64_t i=0;i<nkv;i++){
         if(pos+8 > len) return -1;
@@ -117,9 +125,13 @@ static int parse_mtml_dir(const uint8_t *h, long hlen, mtens **out, int *out_n, 
     if(hlen < 64 || memcmp(h, "MTML", 4) != 0){ fprintf(stderr, MT_E "error: " MT_R "model.mtml magic mismatch\n"); return -1; }
     uint32_t n = r32(h+8);
     *data_off = r64(h+24);
+    if(n > (1ULL << 20)){ fprintf(stderr, MT_E "error: " MT_R "MTML tensor count too large\n"); return -1; }
     int nl_len = 64, f_type_o = 64, f_ndim_o = 68, f_ne_o = 72, f_off_o = 88;
     int ent_sz = mt_mtml_layout(h, n, &nl_len, &f_type_o, &f_ndim_o, &f_ne_o, &f_off_o);
-    if(hlen < 64 + (long)n*ent_sz){ fprintf(stderr, MT_E "error: " MT_R "MTML dir truncated\n"); return -1; }
+    if(ent_sz <= 0 || hlen < 64 + (long)n*ent_sz){ fprintf(stderr, MT_E "error: " MT_R "MTML dir truncated\n"); return -1; }
+    if(*data_off < 64 + (uint64_t)n * (uint64_t)ent_sz){
+        fprintf(stderr, MT_E "error: " MT_R "MTML data offset out of range\n"); return -1;
+    }
     mtens *t = (mtens*)calloc(n ? n : 1, sizeof(mtens));
     if(!t) return -1;
     for(uint32_t i=0;i<n;i++){
@@ -170,10 +182,13 @@ int main(int argc, char **argv){
     uint32_t tn = r32(h64+8);
     uint64_t mtml_data_off = r64(h64+24);
      
-    long probe_len = 64 + (long)tn*MTML_DIR_ENTRY;
-    uint8_t *mh = (uint8_t*)malloc((size_t)probe_len);
+    if(tn > (1ULL << 20) || tn > (UINT32_MAX / MTML_DIR_ENTRY)){
+        close(rfd); free(meta); free(gt); mt_zip_close(z); return 1;
+    }
+    size_t probe_len = 64 + (size_t)tn * MTML_DIR_ENTRY;
+    uint8_t *mh = (uint8_t*)malloc(probe_len);
     if(!mh){ close(rfd); free(meta); free(gt); mt_zip_close(z); return 1; }
-    if(pread(rfd, mh, (size_t)probe_len, (off_t)eml->data_off) != probe_len){
+    if(pread(rfd, mh, probe_len, (off_t)eml->data_off) != (ssize_t)probe_len){
         free(mh); close(rfd); free(meta); free(gt); mt_zip_close(z); return 1;
     }
     int nl_len2 = 64, ft2 = 64, fn2 = 68, fne2 = 72, fo2 = 88;

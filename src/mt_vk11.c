@@ -444,6 +444,7 @@ int mt_vk11_alloc_bytes(size_t bytes,int device_local,uint32_t *out_idx){
 
 int mt_vk11_upload_f32(const float *data,size_t count,uint32_t *out_idx){
     if(!data || count==0 || !out_idx) return -1;
+    if(count > SIZE_MAX / sizeof(float)) return -1;
     size_t bytes=count*sizeof(float);
     if(bytes > (size_t)256u*1024u*1024u) return -1;    
     uint32_t dev_i,stg_i;
@@ -468,8 +469,10 @@ int mt_vk11_upload_f32(const float *data,size_t count,uint32_t *out_idx){
 }
 
 int mt_vk11_readback_f32(uint32_t idx,float *dst,size_t count){
-    if(idx>=g_nbufs)return -1;
+    if(!dst || idx>=g_nbufs || count==0) return -1;
+    if(count > SIZE_MAX / sizeof(float)) return -1;
     size_t bytes=count*sizeof(float);
+    if(bytes > g_bufs[idx].size) return -1;
     uint32_t stg_i;
     if(mt_vk11_alloc_bytes(bytes,0,&stg_i)!=0)return -1;
     VkCommandBuffer cb;
@@ -478,6 +481,7 @@ int mt_vk11_readback_f32(uint32_t idx,float *dst,size_t count){
     vk_vkCmdCopyBuffer(cb,g_bufs[idx].buf,g_bufs[stg_i].buf,1,&cpy);
     end_submit(cb);
     mt_buffer *stg=&g_bufs[stg_i];
+    if(stg->size < bytes) return -1;
     if(!stg->mapped){
         if(vk_vkMapMemory(g_dev,stg->mem,0,bytes,0,&stg->mapped)!=VK_SUCCESS)return -1;
     }
@@ -486,12 +490,14 @@ int mt_vk11_readback_f32(uint32_t idx,float *dst,size_t count){
 }
 
 int mt_vk11_write_bytes(uint32_t idx,size_t offset,const void *src,size_t len){
-    if(idx>=g_nbufs)return -1;
+    if(idx>=g_nbufs || (src == NULL && len != 0)) return -1;
     mt_buffer *b=&g_bufs[idx];
+    if(offset > b->size || len > b->size - offset) return -1;
     if(b->device_local){
         uint32_t stg_i;
         if(mt_vk11_alloc_bytes(len,0,&stg_i)!=0)return -1;
         mt_buffer *stg=&g_bufs[stg_i];
+        if(stg->size < len) return -1;
         if(!stg->mapped){
             if(vk_vkMapMemory(g_dev,stg->mem,0,len,0,&stg->mapped)!=VK_SUCCESS)return -1;
         }
@@ -646,6 +652,7 @@ int mt_vk11_q4k_matvec(uint32_t W_buf, size_t W_uint_off,
                        double *out_gpu_ms){
     if(!g_pipe_q4k) return -1;
     if(W_buf>=g_nbufs||x_buf>=g_nbufs||y_buf>=g_nbufs) return -1;
+    if(rows == 0 || cols == 0 || cols % 32 != 0 || W_uint_off > 0xFFFFFFFFu) return -1;
 
     VkDescriptorSetAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool=g_desc_pool,.descriptorSetCount=1,.pSetLayouts=&g_dsl_mv};
@@ -700,8 +707,9 @@ int mt_vk11_q4k_matvec(uint32_t W_buf, size_t W_uint_off,
 }
 
 int mt_vk11_read_host(uint32_t idx, size_t byte_off, void *dst, size_t len){
-    if(idx>=g_nbufs) return -1;
+    if(idx>=g_nbufs || (dst == NULL && len != 0)) return -1;
     mt_buffer *b=&g_bufs[idx];
+    if(byte_off > b->size || len > b->size - byte_off) return -1;
     if(!b->mapped){
         if(vk_vkMapMemory(g_dev,b->mem,0,b->size,0,&b->mapped)!=VK_SUCCESS) return -1;
     }

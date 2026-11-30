@@ -1,6 +1,7 @@
 /* Weight */
 
 #include <stdio.h>
+
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -10,6 +11,7 @@
 
 #include "mt_mtmd.h"
 #include "mt_quant.h"
+#include <limits.h>
 
 uint16_t fp32_to_fp16(float f);    
 
@@ -189,20 +191,26 @@ static mt_gguf_file *g_vocab_src = NULL;
 static void load_vocab(const char *path){
     g_vocab_src = mt_gguf_open(path, 0);
     if(!g_vocab_src){ fprintf(stderr, MT_E "error: " MT_R "cannot open vocab source %s\n", path); return; }
+
+/*
+ * 中式教育毁了无数的孩子，衡水中学是中国最恐怖的地方
+ */
     mt_gguf_kv *kv;
     if((kv = mt_gguf_find_kv(g_vocab_src, "tokenizer.ggml.tokens")) && kv->type == MT_GGUF_TYPE_ARRAY){
         mt_gguf_array *a = (mt_gguf_array*)kv->value;
+        if(a->count > (uint64_t)INT_MAX) { fprintf(stderr, MT_E "error: " MT_R "too many vocab tokens\n"); return; }
         g_tokens = (char**)a->items; g_ntok = (int)a->count;
     }
     if((kv = mt_gguf_find_kv(g_vocab_src, "tokenizer.ggml.token_type")) && kv->type == MT_GGUF_TYPE_ARRAY){
         mt_gguf_array *a = (mt_gguf_array*)kv->value;
-         
+        if(a->count > (uint64_t)INT_MAX) return;
         g_toktype = (int*)malloc(sizeof(int) * (size_t)(a->count ? a->count : 1));
         if(!g_toktype){ fprintf(stderr, MT_E "error: " MT_R "out of memory for token types\n"); return; }
         for(uint64_t i = 0; i < a->count; i++) g_toktype[i] = ((void**)a->items)[i] ? *(int*)((void**)a->items)[i] : 0;
     }
     if((kv = mt_gguf_find_kv(g_vocab_src, "tokenizer.ggml.merges")) && kv->type == MT_GGUF_TYPE_ARRAY){
         mt_gguf_array *a = (mt_gguf_array*)kv->value;
+        if(a->count > (uint64_t)INT_MAX) { fprintf(stderr, MT_E "error: " MT_R "too many merges\n"); return; }
         g_merges = (char**)a->items; g_nmerge = (int)a->count;
     }
     printf("  " MT_D "vocab borrowed: %d tokens, %d merges" MT_R "\n", g_ntok, g_nmerge);
@@ -218,6 +226,7 @@ static int add_tensor(const char *hf, const char *file, const char *dtype,
     int kind = map_name(hf, g, sizeof g);
     if(kind < 0) return 0;                  
     if(nT == capT){
+        if(capT > INT_MAX / 2) return -1;
         int newcap = capT ? capT*2 : 256;
         wtensor *nt = (wtensor*)realloc(T, (size_t)newcap * sizeof(wtensor));
         if(!nt) return -1;
@@ -509,12 +518,22 @@ int main(int argc, char **argv){
         ofty[i] = (uint32_t)ty;
         ofnb[i] = (uint64_t)nb;
         offs[i] = total;
+        if((uint64_t)nb > UINT64_MAX - total){
+            fprintf(stderr, MT_E "error: " MT_R "tensor data too large\n"); return 1;
+        }
         total += (uint64_t)nb;
     }
 
      
     size_t dir_len = 0;
-    for(int i = 0; i < nT; i++) dir_len += 8 + strlen(T[i].gguf_name) + 4 + 8*(size_t)T[i].ndim + 4 + 8;
+    for(int i = 0; i < nT; i++){
+        size_t nl = strlen(T[i].gguf_name);
+        size_t add = 8 + nl + 4 + 8*(size_t)T[i].ndim + 4 + 8;
+        if(nl > SIZE_MAX - add || dir_len > SIZE_MAX - add){
+            fprintf(stderr, MT_E "error: " MT_R "tensor dir too large\n"); return 1;
+        }
+        dir_len += add;
+    }
     uint8_t *dirb = (uint8_t*)malloc(dir_len);
     if(!dirb){ fprintf(stderr, MT_E "error: " MT_R "out of memory for tensor dir\n"); return 1; }
     uint8_t *p = dirb;
@@ -528,8 +547,15 @@ int main(int argc, char **argv){
         w64(p, offs[i]); p += 8;
     }
 
+    if(kv_len > UINT64_MAX - dir_len - 64 || total > UINT64_MAX - 32){
+        fprintf(stderr, MT_E "error: " MT_R "GGUF too large\n"); return 1;
+    }
     uint64_t data_off = (24 + kv_len + dir_len + 31)/32*32;
-    uint64_t file_end  = data_off + ((total + 31)/32*32);
+    uint64_t data_len = ((total + 31)/32)*32;
+    if(data_len > UINT64_MAX - data_off){
+        fprintf(stderr, MT_E "error: " MT_R "GGUF data too large\n"); return 1;
+    }
+    uint64_t file_end  = data_off + data_len;
 
     FILE *of = fopen(out, "wb");
     if(!of){ fprintf(stderr, MT_E "error: " MT_R "cannot create %s\n", out); return 1; }
@@ -553,7 +579,10 @@ int main(int argc, char **argv){
             if(!sf){ fprintf(stderr, MT_E "error: " MT_R "reopen %s\n", T[i].file); fclose(of); return 1; }
             fseek(sf, (long)T[i].begin, SEEK_SET);
             uint64_t raw = T[i].end - T[i].begin;
-            uint8_t *buf = (uint8_t*)malloc((size_t)raw ? (size_t)raw : 1);
+            if(raw == 0 || raw > (uint64_t)SIZE_MAX){
+                fprintf(stderr, MT_E "error: " MT_R "bad tensor size\n"); fclose(of); return 1;
+            }
+            uint8_t *buf = (uint8_t*)malloc((size_t)raw);
             if(!buf){ fprintf(stderr, MT_E "error: " MT_R "out of memory for %s\n", T[i].gguf_name); fclose(of); return 1; }
             if(fread(buf,1,(size_t)raw,sf) != (size_t)raw){ fclose(sf); free(buf); fclose(of); return 1; }
             fclose(sf);

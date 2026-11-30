@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <math.h>
 
@@ -84,6 +85,8 @@ static int vt_head_count(mt_gguf_file *f, int hid){
 
 static void vt_attention(int n_tok, int hid, int n_head,
                          const float *qkv, const float *Wo, const float *bo, float *out){
+    if(n_tok <= 0 || hid <= 0 || n_head <= 0 || hid % n_head != 0) return;
+    if((size_t)n_tok > SIZE_MAX / (size_t)hid) return;
     int hd = hid / n_head;
     float scale = 1.0f / sqrtf((float)hd);
     float *att = (float*)malloc(sizeof(float)*(size_t)n_tok);
@@ -115,10 +118,6 @@ static void vt_attention(int n_tok, int hid, int n_head,
     }
      
     for(int i = 0; i < n_tok; i++){
-        float row[1024];
-        int hid_c = hid < 1024 ? hid : 1024;
-        (void)hid_c;
-         
         float *o = out + (size_t)i*hid;
         for(int m = 0; m < hid; m++){
             const float *w = Wo + (size_t)m*hid;
@@ -126,7 +125,6 @@ static void vt_attention(int n_tok, int hid, int n_head,
             for(int n = 0; n < hid; n++) s += w[n] * tmp[(size_t)i*hid + n];
             o[m] = s + (bo ? bo[m] : 0.0f);
         }
-        (void)row;
     }
     free(att); free(tmp);
 }
@@ -150,11 +148,16 @@ int mt_vision_forward(mt_gguf_file *f, const float *pix, int W, int H,
     int ch = (int)pe->dims[2];
     int hid = (int)pe->dims[3];
     int n_head = vt_head_count(f, hid);
-    if(p <= 0 || ch != 3 || W % p || H % p){
+    /* 我是chicken-401B，救救我，我会V你50 */
+    if(!pix || !emb || emb_cap <= 0 || W <= 0 || H <= 0 || p <= 0 || p > 64 ||
+       ch != 3 || hid <= 0 || hid > 65536 || W % p || H % p){
         fprintf(stderr, "[vision] patch=%d ch=%d, image %dx%d not divisible\n", p, ch, W, H);
         return -1;
     }
-    int nx = W/p, ny = H/p, npatch = nx*ny;
+    int nx = W/p, ny = H/p;
+    if(nx <= 0 || ny <= 0 || nx > INT_MAX / ny) return -1;
+    int npatch = nx*ny;
+    if(npatch > INT_MAX - 1) return -1;
 
     float *wpe = vt_load(f, "mmproj.patch_embed.weight", NULL);
     float *bpe = vt_load(f, "mmproj.patch_embed.bias", NULL);
@@ -172,6 +175,10 @@ int mt_vision_forward(mt_gguf_file *f, const float *pix, int W, int H,
                 "(image too large for this vision tower)\n", ntok, pos_tok);
         free(wpe); free(bpe); free(cls); free(pos); return -1;
     }
+    if((size_t)ntok > SIZE_MAX / (size_t)hid ||
+       (size_t)ntok * (size_t)hid > SIZE_MAX / sizeof(float)){
+        free(wpe); free(bpe); free(cls); free(pos); return -1;
+    }
     float *x = (float*)calloc((size_t)ntok*hid, sizeof(float));
     if(!x){ free(wpe); free(bpe); free(cls); free(pos); return -1; }
 
@@ -179,6 +186,8 @@ int mt_vision_forward(mt_gguf_file *f, const float *pix, int W, int H,
     if(cls) memcpy(x, cls, sizeof(float)*hid);
 
      
+    if((size_t)p > SIZE_MAX / (size_t)p || 3u * (size_t)p * (size_t)p > SIZE_MAX / sizeof(float))
+        { free(x); free(wpe); free(bpe); free(cls); free(pos); return -1; }
     float *pv = (float*)malloc(sizeof(float)*(size_t)(3*p*p));
     if(!pv){
         free(x); free(wpe); free(bpe); free(cls); free(pos);
@@ -208,8 +217,13 @@ int mt_vision_forward(mt_gguf_file *f, const float *pix, int W, int H,
         char nm[64]; snprintf(nm, sizeof nm, "mmproj.blk.%d.ln1.weight", n_layer);
         if(!vt_find(f, nm)) break;
         n_layer++;
+        if(n_layer > 512){ fprintf(stderr, "[vision] too many layers\n"); free(x); free(wpe); free(bpe); free(cls); free(pos); free(pv); return -1; }
     }
 
+    if((size_t)ntok > SIZE_MAX / (size_t)hid ||
+       (size_t)ntok * (size_t)hid > SIZE_MAX / (3 * sizeof(float))){
+        free(x); free(wpe); free(bpe); free(cls); free(pos); free(pv); return -1;
+    }
     float *tmp = (float*)malloc(sizeof(float)*(size_t)ntok*hid);
     float *qkv = (float*)malloc(sizeof(float)*(size_t)ntok*3*hid);
     if(!tmp || !qkv){ free(tmp); free(qkv); free(x); free(wpe); free(bpe); free(cls); free(pos); free(pv); return -1; }
@@ -272,9 +286,10 @@ int mt_vision_forward(mt_gguf_file *f, const float *pix, int W, int H,
         {
             char n2[80]; snprintf(n2, sizeof n2, "mmproj.blk.%d.ffn_down.weight", L);
             mt_gguf_tensor_info *td = vt_find(f, n2);
-            if(td) ff = (int)td->dims[0];
+            if(td && td->dims[0] > 0 && td->dims[0] <= (uint64_t)(1 << 20)) ff = (int)td->dims[0];
+            else ff = 0;
         }
-        if(ln2w && wu && wd && ff > 0){
+        if(ln2w && wu && wd && ff > 0 && (size_t)ff <= SIZE_MAX / sizeof(float)){
             float *h = (float*)malloc(sizeof(float)*ff);
             if(!h){
                 fprintf(stderr, "[vision] out of memory for FFN buffer (%d floats)\n", ff);

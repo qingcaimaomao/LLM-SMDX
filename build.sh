@@ -373,7 +373,7 @@ fi
 
 COMMON_SRCS="src/mt_gguf.c src/mt_quant.c src/mt_ref.c src/mt_forward.c src/mt_kv.c \
     src/mt_sampler.c src/mt_bpe.c src/mt_neon.c src/mt_family.c src/mt_log.c \
-    src/mt_zip.c src/mt_mtmd.c src/mt_npu.c src/mt_nnapi.c $GPU_SRC"
+    src/mt_zip.c src/mt_mtmd.c src/mt_json.c src/mt_npu.c src/mt_nnapi.c $GPU_SRC"
 CLI_SRCS="src/mt_cli_args.c src/mt_cli_shell.c src/mt_llm_cli.c src/mt_cli_http.c"
 EXTRA_SRCS="src/mt_http.c src/mt_completion.c src/mt_mtmd_tool.c \
     src/mt_mtmd_unpack.c src/mt_weight.c src/mt_quantize.c \

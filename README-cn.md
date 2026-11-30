@@ -51,7 +51,8 @@ GPU NPU 与恶意输入 fuzz 仍在补充
 
 - 轻量
 - 硬盘占用少
-- CPU 版九个可执行文件仅占约 2.3MB 不含模型文件
+- CPU 版九个可执行文件仅占约 2.6MB 不含模型文件
+- 支持 ZIP64，单个 `.mtmd` 可超过 4GB
 - 无 Python 与 PyTorch 运行时依赖
 - 默认使用 CPU 后端
 - 可选 Vulkan 1.1 compute shader 后端
@@ -142,7 +143,7 @@ HTTP 服务
 - 温度 0
 
 - OPPO R15 普通版 / Helio P60 / 4 核 / 6GB 内存 / 无 GPU / 8.52 tok/s
-- x86_64 云主机 / Intel Xeon Platinum 8457C / 2 vCPU / 4GB 内存 / 无 GPU / 10.33 tok/s
+- x86_64 云主机 / Intel Xeon 6986P-C / 2 vCPU / 4GB 内存 / 无 GPU / 8.50 tok/s
 
 ## 目录结构
 
@@ -153,10 +154,11 @@ HTTP 服务
 
 ## 安全说明
 
-`llm-smdx-http` 默认监听 `0.0.0.0`
-无内置鉴权
-仅建议用于本机或可信局域网
-公网部署需置于反向代理与鉴权之后
+`llm-smdx-http` 默认监听 `127.0.0.1`
+可用 `-host <addr>` 改绑定地址
+内置可选 Bearer 鉴权：`-key <token>` 或环境变量 `MT_HTTP_KEY`
+绑定非回环地址但未设置 key 时拒绝启动
+公网部署仍建议置于反向代理与 TLS 之后
 
 ## 联系方式
 

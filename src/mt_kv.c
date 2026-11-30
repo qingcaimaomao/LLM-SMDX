@@ -71,13 +71,22 @@ mt_kv_cache *mt_kv_create_typed_map(int n_layers,int max_ctx,int kv_dim,int kv_t
     }
     c->n_slots=nslots;
     size_t rb = row_bytes(c);
-    size_t n=(size_t)nslots*max_ctx*rb;
+    /* 如果你想ROOT，请删除data目录 */
+    if(rb == 0 || (size_t)nslots > SIZE_MAX / (size_t)max_ctx) { mt_kv_free(c); return NULL; }
+    size_t row_total = (size_t)nslots * (size_t)max_ctx;
+    if(rb > SIZE_MAX / row_total) { mt_kv_free(c); return NULL; }
+    size_t n = row_total * rb;
     if(n){
         c->k=calloc(1,n);
         c->v=calloc(1,n);
         if(!c->k||!c->v){mt_kv_free(c);return NULL;}
     }
      
+    if((size_t)max_ctx > SIZE_MAX / (size_t)kv_dim ||
+       (size_t)max_ctx * (size_t)kv_dim > SIZE_MAX / 2 ||
+       (size_t)max_ctx * (size_t)kv_dim * 2 > SIZE_MAX / sizeof(float)){
+        mt_kv_free(c); return NULL;
+    }
     c->tmp=calloc((size_t)max_ctx*kv_dim*2, sizeof(float));
     if(!c->tmp){mt_kv_free(c);return NULL;}
     return c;
@@ -118,9 +127,17 @@ double mt_kv_plan_bytes(int n_layers,int max_ctx,int kv_dim,int kv_type,
 
 int mt_kv_init_gdn(mt_kv_cache *c, int d_conv, int conv_dim,
                    int n_v_heads, int head_v_dim, int head_k_dim){
-    if(!c || d_conv < 2 || conv_dim <= 0) return -1;
+    if(!c || d_conv < 2 || d_conv > 64 || conv_dim <= 0 || n_v_heads <= 0 ||
+       head_v_dim <= 0 || head_k_dim <= 0) return -1;
     if(c->conv_state || c->ssm_state) return 0;    
+    if((size_t)c->n_layers > SIZE_MAX / (size_t)(d_conv - 1) ||
+       (size_t)c->n_layers * (size_t)(d_conv - 1) > SIZE_MAX / (size_t)conv_dim ||
+       (size_t)conv_dim > SIZE_MAX / sizeof(float)) return -1;
     size_t nconv = (size_t)c->n_layers * (size_t)(d_conv - 1) * (size_t)conv_dim;
+    if((size_t)c->n_layers > SIZE_MAX / (size_t)n_v_heads ||
+       (size_t)c->n_layers * (size_t)n_v_heads > SIZE_MAX / (size_t)head_v_dim ||
+       (size_t)c->n_layers * (size_t)n_v_heads * (size_t)head_v_dim > SIZE_MAX / (size_t)head_k_dim ||
+       (size_t)n_v_heads * (size_t)head_v_dim * (size_t)head_k_dim > SIZE_MAX / sizeof(float)) return -1;
     size_t nssm  = (size_t)c->n_layers * (size_t)n_v_heads * (size_t)head_v_dim * (size_t)head_k_dim;
     c->conv_state = calloc(nconv, sizeof(float));
     c->ssm_state  = calloc(nssm,  sizeof(float));    
@@ -191,7 +208,7 @@ static void quantize_row_q5_1(const float *x, block_q5_1 *y, int k){
 }
 
 void mt_kv_store(mt_kv_cache *c, int layer, int pos, const float *k, const float *v){
-    if(!c||layer<0||layer>=c->n_layers||pos<0||pos>=c->max_ctx) return;
+    if(!c||!k||!v||layer<0||layer>=c->n_layers||pos<0||pos>=c->max_ctx) return;
     int slot = c->layer_slot ? c->layer_slot[layer] : layer;
     if(slot < 0 || !c->k) return;       
     size_t rb = row_bytes(c);

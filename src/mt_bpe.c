@@ -5,11 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 typedef struct { int left, right, rank; } bpe_merge;
 typedef struct { char *key; int klen; int id; } bpe_hent;
 
-#define BPE_HASH_SIZE 524287   
+#define BPE_HASH_MAX  (1 << 24)
+#define BPE_TOKEN_MAX 1024
 
 struct mt_bpe {
     int   n_vocab;
@@ -23,6 +25,7 @@ struct mt_bpe {
     int    merge_ht_cap;
      
     bpe_hent *htab;
+    int    htab_cap;
 };
 
 static unsigned fnv1a(const void *p, int n){
@@ -76,10 +79,10 @@ static int token_to_bytes(const char *token, char *out, int cap){
 }
 
 static void ht_insert(mt_bpe *b, const char *key, int klen, int id){
-    if(klen <= 0 || klen > 127) return;
-    unsigned h = fnv1a(key, klen) % BPE_HASH_SIZE;
-    for(int probe = 0; probe < BPE_HASH_SIZE; probe++){
-        bpe_hent *e = &b->htab[(h + probe) % BPE_HASH_SIZE];
+    if(!b || !b->htab || b->htab_cap <= 0 || klen <= 0 || klen >= BPE_TOKEN_MAX) return;
+    unsigned h = fnv1a(key, klen) % (unsigned)b->htab_cap;
+    for(int probe = 0; probe < b->htab_cap; probe++){
+        bpe_hent *e = &b->htab[(h + (unsigned)probe) % (unsigned)b->htab_cap];
         if(e->klen == 0){
             e->key  = malloc(klen);
             if(!e->key) return;
@@ -96,12 +99,10 @@ static void ht_insert(mt_bpe *b, const char *key, int klen, int id){
 }
 
 static int ht_find(mt_bpe *b, const char *key, int klen){
-    if(klen <= 0 || klen > 127) return -1;
-    unsigned h = fnv1a(key, klen) % BPE_HASH_SIZE;
-     
-
-    for(int probe = 0; probe < 256; probe++){
-        bpe_hent *e = &b->htab[(h + probe) % BPE_HASH_SIZE];
+    if(!b || !b->htab || b->htab_cap <= 0 || klen <= 0 || klen >= BPE_TOKEN_MAX) return -1;
+    unsigned h = fnv1a(key, klen) % (unsigned)b->htab_cap;
+    for(int probe = 0; probe < b->htab_cap; probe++){
+        bpe_hent *e = &b->htab[(h + (unsigned)probe) % (unsigned)b->htab_cap];
         if(e->klen == 0) return -1;
         if(e->klen == klen && memcmp(e->key, key, klen) == 0) return e->id;
     }
@@ -131,7 +132,14 @@ mt_bpe *mt_bpe_load(mt_gguf_file *f){
     b->n_vocab = n_vocab;
     b->vocab = calloc((size_t)n_vocab, sizeof(char*));
     b->vlen  = calloc((size_t)n_vocab, sizeof(int));
-    b->htab  = calloc(BPE_HASH_SIZE, sizeof(bpe_hent));
+    int hcap = 1;
+    while(hcap < n_vocab * 2 && hcap < BPE_HASH_MAX) hcap <<= 1;
+    if(hcap < n_vocab || hcap <= 0){
+        free(b->vocab); free(b->vlen); free(b);
+        return NULL;
+    }
+    b->htab  = calloc((size_t)hcap, sizeof(bpe_hent));
+    b->htab_cap = hcap;
     if(!b->vocab || !b->vlen || !b->htab){
         MT_LOG("[BPE] alloc failed: vocab=%d\n", n_vocab);
         free(b->vocab); free(b->vlen); free(b->htab); free(b);
@@ -142,19 +150,20 @@ mt_bpe *mt_bpe_load(mt_gguf_file *f){
         char *s = (char*)items[i];
         if(!s) s = "";
         b->vocab[i] = s;
-        b->vlen[i]  = (int)strlen(s);
+        size_t vl = strlen(s);
+        b->vlen[i]  = (vl > (size_t)INT_MAX) ? INT_MAX : (int)vl;
     }
     for(int i = 0; i < 324; i++) b->byte_map[i] = -1;
 
      
     for(int i = 0; i < n_vocab; i++){
-        char buf[128];
+        char buf[BPE_TOKEN_MAX];
         int n = token_to_bytes(b->vocab[i], buf, sizeof(buf));
         if(n > 0) ht_insert(b, buf, n, i);
     }
      
     for(int i = 0; i < n_vocab; i++){
-        char buf[128];
+        char buf[BPE_TOKEN_MAX];
         int n = token_to_bytes(b->vocab[i], buf, sizeof(buf));
         if(n != 1) continue;
         int cp = byte_to_cp((unsigned char)buf[0]);
@@ -195,10 +204,10 @@ mt_bpe *mt_bpe_load(mt_gguf_file *f){
                 if(!sp) continue;
                 int n1 = (int)(sp - mstr);
                 int n2 = (int)strlen(sp+1);
-                if(n1 <= 0 || n2 <= 0 || n1 >= 64 || n2 >= 64) continue;
+                if(n1 <= 0 || n2 <= 0 || n1 >= 512 || n2 >= 512) continue;
 
-                char a_bytes[128], b_bytes[128];
-                char a_tok[64], b_tok[64];
+                char a_bytes[BPE_TOKEN_MAX], b_bytes[BPE_TOKEN_MAX];
+                char a_tok[512], b_tok[512];
                 memcpy(a_tok, mstr, n1); a_tok[n1] = 0;
                 memcpy(b_tok, sp+1, n2); b_tok[n2] = 0;
 
@@ -225,17 +234,17 @@ mt_bpe *mt_bpe_load(mt_gguf_file *f){
      
 
     int _hused = 0;
-    for(int _i = 0; _i < BPE_HASH_SIZE; _i++) if(b->htab[_i].klen > 0) _hused++;
+    for(int _i = 0; _i < b->htab_cap; _i++) if(b->htab[_i].klen > 0) _hused++;
     MT_LOG("[BPE] vocab=%d merges=%d hash=%d/%d (%.1f%%)\n",
-            b->n_vocab, b->n_merges, _hused, BPE_HASH_SIZE,
-            100.0 * _hused / BPE_HASH_SIZE);
+            b->n_vocab, b->n_merges, _hused, b->htab_cap,
+            100.0 * _hused / (double)b->htab_cap);
     return b;
 }
 
 void mt_bpe_free(mt_bpe *b){
     if(!b) return;
     if(b->htab){
-        for(int i = 0; i < BPE_HASH_SIZE; i++)
+        for(int i = 0; i < b->htab_cap; i++)
             if(b->htab[i].klen > 0) free(b->htab[i].key);
         free(b->htab);
     }
@@ -253,12 +262,12 @@ int mt_bpe_vocab_size(mt_bpe *b){ return b ? b->n_vocab : 0; }
 
 int mt_bpe_find_special(mt_bpe *b, const char *name){
     if(!b || !name) return -1;
-    char bytes[256];
+    char bytes[BPE_TOKEN_MAX];
     int n = token_to_bytes(name, bytes, sizeof(bytes));
     if(n <= 0) return -1;
     int id = ht_find(b, bytes, n);
     if(id < 0 || id >= b->n_vocab) return -1;
-    char check[256];
+    char check[BPE_TOKEN_MAX];
     int cn = token_to_bytes(b->vocab[id], check, sizeof(check));
     if(cn != n || memcmp(check, bytes, n) != 0){
         return -1;
@@ -329,12 +338,12 @@ static int find_merge_rank(mt_bpe *b, int lid, int rid){
 }
 
 static int find_merged_id(mt_bpe *b, int lid, int rid){
-    char lb[64], rb[64];
+    char lb[BPE_TOKEN_MAX], rb[BPE_TOKEN_MAX];
     int ln = token_to_bytes(b->vocab[lid], lb, sizeof(lb));
     int rn = token_to_bytes(b->vocab[rid], rb, sizeof(rb));
     if(ln < 0 || rn < 0) return -1;
-    if(ln + rn >= 127) return -1;
-    char whole[128];
+    if(ln + rn >= BPE_TOKEN_MAX) return -1;
+    char whole[BPE_TOKEN_MAX * 2];
     memcpy(whole, lb, ln);
     memcpy(whole + ln, rb, rn);
     return ht_find(b, whole, ln + rn);
@@ -345,15 +354,10 @@ static int find_merged_id(mt_bpe *b, int lid, int rid){
 int mt_bpe_encode(mt_bpe *b, const char *text, int *out, int cap){
     if(!b || !text) return 0;
     int nout = 0;
-    int nbytes = (int)strlen(text);
-     
-
-    if(nbytes > 4096){
-        int drop = nbytes - 4096;
-        while(drop < nbytes && (((unsigned char)text[drop]) & 0xC0) == 0x80) drop++;
-        text += drop;
-        nbytes -= drop;
-    }
+    /* 多吃方便面，方便多见面 */
+    size_t nb = strlen(text);
+    if(nb > (size_t)INT_MAX) return 0;
+    int nbytes = (int)nb;
     int *ids = malloc((size_t)nbytes * sizeof(int));
     if(!ids) return 0;
     int n = 0;
@@ -399,13 +403,16 @@ char *mt_bpe_decode(mt_bpe *b, const int *ids, int n){
     for(int i = 0; i < n; i++){
         int id = ids[i];
         if(id < 0 || id >= b->n_vocab) continue;
-        char buf[128];
+        char buf[BPE_TOKEN_MAX];
         int m = token_to_bytes(b->vocab[id], buf, sizeof(buf));
         if(m <= 0) continue;
-        if(len + (size_t)m + 1 > cap){
-            char *tmp = realloc(out, cap = (len + (size_t)m + 1) * 2);
-            if(!tmp){ free(out); return NULL; }    
-            out = tmp;
+        size_t need = len + (size_t)m + 1;
+        if(need > (size_t)-1 / 2) { free(out); return NULL; }
+        if(need > cap){
+            size_t newcap = need * 2;
+            char *tmp = realloc(out, newcap);
+            if(!tmp){ free(out); return NULL; }
+            out = tmp; cap = newcap;
         }
         memcpy(out + len, buf, m);
         len += m;

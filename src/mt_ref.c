@@ -987,6 +987,7 @@ static int mt_attn_gq_run(const float *Q, const float *K, const float *V, float 
 int mt_ref_attention(const float *Q, const float *K, const float *V, float *out,
                      int n_heads, int n_kv_heads, int head_dim, int n_kv){
     double _t0 = _ms_now();
+    if(!Q||!K||!V||!out) { g_t_at += _ms_now()-_t0; return -1; }
     if(n_heads<=0||n_kv_heads<=0||n_kv<=0||n_heads%n_kv_heads!=0){ g_t_at += _ms_now()-_t0; return -1; }
     if(head_dim <= 0) { g_t_at += _ms_now()-_t0; return -1; }
     int group = n_heads / n_kv_heads;
@@ -1177,7 +1178,7 @@ static int mt_matvec_quant_q8(const void *W, unsigned type,
      
 
     if(blck == 256){
-        static block_q8_K *c_k = NULL; static int c_k_n = 0;
+        static __thread block_q8_K *c_k = NULL; static __thread int c_k_n = 0;
         int need = cols / 256;
         if(c_k_n < need){
             block_q8_K *p2 = realloc(c_k, (size_t)need * sizeof(block_q8_K));
@@ -1187,7 +1188,7 @@ static int mt_matvec_quant_q8(const void *W, unsigned type,
         a_k = c_k;
         mt_quantize_row_q8_K(x, a_k, cols);
     } else if(blck == 32){
-        static block_q8_0 *c_0 = NULL; static int c_0_n = 0;
+        static __thread block_q8_0 *c_0 = NULL; static __thread int c_0_n = 0;
         int need = cols / 32;
         if(c_0_n < need){
             block_q8_0 *p2 = realloc(c_0, (size_t)need * sizeof(block_q8_0));

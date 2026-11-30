@@ -8,32 +8,32 @@ typedef struct {
     int n_layers, n_embd, n_heads, n_kv_heads, n_ff, head_dim, kv_dim, vocab_size;
     float rope_theta, rms_eps;
     int   rope_type;
-    float partial_rotary_factor;   
+    float partial_rotary_factor;
     int   tok_im_start, tok_im_end;
-    int   n_pos;           
-    int   is_gpt2;         
-    mt_model_info info;   
+    int   n_pos;
+    int   is_gpt2;
+    mt_model_info info;
 
-     
 
-    int   is_hybrid;           
-    int   ssm_d_conv;          
-    int   ssm_d_inner;         
-    int   ssm_d_state;         
-    int   ssm_dt_rank;         
-    int   ssm_n_group;         
-    int   full_attn_interval;  
-    int   n_recr;              
-    int   is_recr[128];        
+
+    int   is_hybrid;
+    int   ssm_d_conv;
+    int   ssm_d_inner;
+    int   ssm_d_state;
+    int   ssm_dt_rank;
+    int   ssm_n_group;
+    int   full_attn_interval;
+    int   n_recr;
+    int   is_recr[512];
 } mt_cfg;
 
 int mt_cfg_read(mt_gguf_file *f, mt_cfg *cfg);
 
- 
+
 float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
                       int token_id, int pos,
                       const float *kv_k, const float *kv_v, int n_kv);
- 
+
 float *mt_forward_step_emb(mt_gguf_file *f, const mt_cfg *cfg,
                            struct mt_kv_cache *kvc, const float *emb, int pos);
 float *mt_forward_step(mt_gguf_file *f, const mt_cfg *cfg,

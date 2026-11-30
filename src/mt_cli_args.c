@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <math.h>
+#include <limits.h>
 
 void mt_args_default(mt_cli_args *a){
     memset(a, 0, sizeof(*a));
@@ -42,7 +45,7 @@ void mt_args_help(void){
         "\n" MT_S "PERFORMANCE" MT_R "\n"
         "  " MT_O "-t" MT_R " <N>           CPU threads                            " MT_D "[default 4]" MT_R "\n"
         "  " MT_O "-ctx" MT_R " <N>         context window, tokens                  " MT_D "[default 2048]" MT_R "\n"
-        "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default 8]" MT_R "\n"
+        "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default 16]" MT_R "\n"
         "  " MT_O "-no-mmap" MT_R "       load weights into heap, skip page cache\n"
         "\n" MT_S "BACKENDS" MT_R "\n"
         "  " MT_O "-gpu" MT_R " <N>         offload N layers to GPU backend         " MT_D "[default 0]" MT_R "\n"
@@ -55,7 +58,7 @@ void mt_args_help(void){
         "  " MT_O "-temp" MT_R " <f>        temperature                            " MT_D "[default 0.80]" MT_R "\n"
         "  " MT_O "-topk" MT_R " <N>        top-k sampling                         " MT_D "[default 40]" MT_R "\n"
         "  " MT_O "-topp" MT_R " <f>        top-p sampling                         " MT_D "[default 0.95]" MT_R "\n"
-        "  " MT_O "-n" MT_R " <N>           max new tokens                         " MT_D "[default 32]" MT_R "\n"
+        "  " MT_O "-n" MT_R " <N>           max new tokens                         " MT_D "[default 256]" MT_R "\n"
         "  " MT_O "-seed" MT_R " <N>        fixed RNG seed                         " MT_D "[default random]" MT_R "\n"
         "\n" MT_S "PROMPT" MT_R "\n"
         "  " MT_O "-system" MT_R " <str>    custom system prompt\n"
@@ -82,6 +85,24 @@ void mt_args_help(void){
         "\n");
 }
 
+static int parse_long_opt(const char *v, long minv, long maxv, long *out){
+    if(!v || !*v) return -1;
+    errno = 0; char *ep = NULL;
+    long x = strtol(v, &ep, 10);
+    if(errno || ep == v || *ep || x < minv || x > maxv) return -1;
+    *out = x;
+    return 0;
+}
+
+static int parse_float_opt(const char *v, double minv, double maxv, float *out){
+    if(!v || !*v) return -1;
+    errno = 0; char *ep = NULL;
+    double x = strtod(v, &ep);
+    if(errno || ep == v || *ep || !isfinite(x) || x < minv || x > maxv) return -1;
+    *out = (float)x;
+    return 0;
+}
+
 int mt_args_parse(int argc, char **argv, mt_cli_args *a){
     mt_args_default(a);
     for(int i=1;i<argc;i++){
@@ -92,33 +113,79 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         if(!strcmp(k,"-f32")){ a->force_f32=1; continue; }
         if(!strcmp(k,"-no-chatml")){ a->no_chatml=1; continue; }
         if(!strcmp(k,"-no-system")){ a->no_system=1; continue; }
-        if(!strcmp(k,"-no-mmap")){ a->no_mmap=1; continue; }    
+        if(!strcmp(k,"-no-mmap")){ a->no_mmap=1; continue; }
         if(!strcmp(k,"-mmap")){ a->no_mmap=0; continue; }
         if(!strcmp(k,"-dev")||!strcmp(k,"-debug")){ a->dev=1; continue; }
         if(!strcmp(k,"-http")){ a->http=1; continue; }
+        if(!strcmp(k,"-no-error")){ a->no_error=1; continue; }
         if(i+1>=argc){
             fprintf(stderr,"missing value for %s\n",k); return -1;
         }
         const char *v = argv[++i];
-        if     (!strcmp(k,"-m"))    a->model_path=v;
-        else if(!strcmp(k,"-gpu") || !strcmp(k,"-gpu-n"))  a->gpu_layers = atoi(v);
-        else if(!strcmp(k,"-t") || !strcmp(k,"-cpu-n"))    a->threads    = atoi(v);
-        else if(!strcmp(k,"-ctx"))  a->ctx          = atoi(v);
-        else if(!strcmp(k,"-ag"))   a->active_cores = atoi(v);
-        else if(!strcmp(k,"-temp")) a->temp         = (float)atof(v);
-        else if(!strcmp(k,"-topk")) a->top_k        = atoi(v);
-        else if(!strcmp(k,"-topp")) a->top_p        = (float)atof(v);
-        else if(!strcmp(k,"-n"))    a->n_predict    = atoi(v);
-        else if(!strcmp(k,"-r")||!strcmp(k,"--repeat-penalty")) a->repeat_penalty = (float)atof(v);
-        else if(!strcmp(k,"-rn")||!strcmp(k,"--repeat-last-n")) a->repeat_last_n = atoi(v);
+        long x = 0;
+        if(!strcmp(k,"-m")) a->model_path = v;
+        else if(!strcmp(k,"-gpu") || !strcmp(k,"-gpu-n")){
+            if(parse_long_opt(v, 0, 512, &x)) { fprintf(stderr,"bad value for %s: %s\n",k,v); return -1; }
+            a->gpu_layers = (int)x;
+        }
+        else if(!strcmp(k,"-t") || !strcmp(k,"-cpu-n")){
+            if(parse_long_opt(v, 0, 16, &x)) { fprintf(stderr,"bad value for %s: %s\n",k,v); return -1; }
+            a->threads = (int)x;
+        }
+        else if(!strcmp(k,"-ctx")){
+            if(parse_long_opt(v, 8, 65536, &x)) { fprintf(stderr,"-ctx must be 8..65536\n"); return -1; }
+            a->ctx = (int)x;
+        }
+        else if(!strcmp(k,"-ag")){
+            if(parse_long_opt(v, 1, 16, &x)) { fprintf(stderr,"bad value for -ag: %s\n",v); return -1; }
+            a->active_cores = (int)x;
+        }
+        else if(!strcmp(k,"-temp")){
+            if(parse_float_opt(v, 0.0, 5.0, &a->temp)) { fprintf(stderr,"-temp must be 0..5\n"); return -1; }
+        }
+        else if(!strcmp(k,"-topk")){
+            if(parse_long_opt(v, 1, 4096, &x)) { fprintf(stderr,"-topk must be 1..4096\n"); return -1; }
+            a->top_k = (int)x;
+        }
+        else if(!strcmp(k,"-topp")){
+            if(parse_float_opt(v, 0.0, 1.0, &a->top_p)) { fprintf(stderr,"-topp must be 0..1\n"); return -1; }
+        }
+        else if(!strcmp(k,"-n")){
+            if(parse_long_opt(v, 1, 8192, &x)) { fprintf(stderr,"-n must be 1..8192\n"); return -1; }
+            a->n_predict = (int)x;
+        }
+        else if(!strcmp(k,"-r")||!strcmp(k,"--repeat-penalty")){
+            if(parse_float_opt(v, 0.5, 3.0, &a->repeat_penalty)) { fprintf(stderr,"bad repeat penalty\n"); return -1; }
+        }
+        else if(!strcmp(k,"-rn")||!strcmp(k,"--repeat-last-n")){
+            if(parse_long_opt(v, 0, 65536, &x)) { fprintf(stderr,"bad repeat-last-n\n"); return -1; }
+            a->repeat_last_n = (int)x;
+        }
         else if(!strcmp(k,"-system")) a->system_prompt = v;
-        else if(!strcmp(k,"-pb"))   a->prefill_batch = atoi(v);
-        else if(!strcmp(k,"-seed")) a->seed         = (unsigned)strtoul(v,NULL,10);
-        else if(!strcmp(k,"-npu")||!strcmp(k,"-npu-n")) a->npu_layers = (int)strtol(v,NULL,10);
-        else if(!strcmp(k,"-mem-guard")||!strcmp(k,"-memguard")) a->mem_guard_mb = (int)strtol(v,NULL,10);
-        else if(!strcmp(k,"-no-error"))  a->no_error  = 1;
-        else if(!strcmp(k,"-http-port")) a->http_port = atoi(v);
-        else if(!strcmp(k,"-http-key"))  a->http_key  = v;
+        else if(!strcmp(k,"-pb")){
+            if(parse_long_opt(v, 1, 512, &x)) { fprintf(stderr,"-pb must be 1..512\n"); return -1; }
+            a->prefill_batch = (int)x;
+        }
+        else if(!strcmp(k,"-seed")){
+            if(parse_long_opt(v, 0, (long)UINT_MAX, &x)) { fprintf(stderr,"bad seed\n"); return -1; }
+            a->seed = (unsigned)x;
+        }
+        else if(!strcmp(k,"-npu")||!strcmp(k,"-npu-n")){
+            if(parse_long_opt(v, 0, 512, &x)) { fprintf(stderr,"bad npu layer count\n"); return -1; }
+            a->npu_layers = (int)x;
+        }
+        else if(!strcmp(k,"-mem-guard")||!strcmp(k,"-memguard")){
+            if(parse_long_opt(v, 0, 65536, &x)) { fprintf(stderr,"-mem-guard must be 0..65536 MB\n"); return -1; }
+            a->mem_guard_mb = (int)x;
+        }
+        else if(!strcmp(k,"-http-port")){
+            if(parse_long_opt(v, 1, 65535, &x)) { fprintf(stderr,"-http-port must be 1..65535\n"); return -1; }
+            a->http_port = (int)x;
+        }
+        else if(!strcmp(k,"-http-key")){
+            if(strlen(v) > 256){ fprintf(stderr,"-http-key too long (max 256)\n"); return -1; }
+            a->http_key = v;
+        }
         else if(!strcmp(k,"-kv")||!strcmp(k,"-kv-type")){
             if(!strcmp(v,"f32"))                a->kv_type = MT_KV_F32;
             else if(!strcmp(v,"f16"))           a->kv_type = MT_KV_F16;
@@ -131,13 +198,10 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         else { fprintf(stderr,"unknown arg: %s\n",k); return -1; }
     }
     if(a->help) return 0;
-     
     if(a->http_key && a->http_key[0]) a->http = 1;
     if(!a->model_path){ fprintf(stderr,"-m <model.gguf> required\n"); return -1; }
-    if(a->ctx < 8){
-        fprintf(stderr, "-ctx must be >= 8 (got %d)\n", a->ctx);
-        return -1;
-    }
-    if(a->n_predict < 0) return -1;
+    if(a->ctx < 8 || a->ctx > 65536){ fprintf(stderr,"-ctx must be 8..65536\n"); return -1; }
+    if(a->n_predict < 1 || a->n_predict > 8192){ fprintf(stderr,"-n must be 1..8192\n"); return -1; }
+    if(a->gpu_layers < 0 || a->npu_layers < 0) return -1;
     return 0;
 }

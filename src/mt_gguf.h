@@ -79,6 +79,7 @@ const uint8_t *mt_gguf_tensor_data(mt_gguf_file *f,
 int  mt_gguf_tensor_pread(mt_gguf_file *f, const mt_gguf_tensor_info *ti,
                           void *dst, size_t len);
 void mt_gguf_dump(mt_gguf_file *f);
+int  mt_gguf_validate_tensor_layout(mt_gguf_file *f);
 
 void mt_gguf_preload(mt_gguf_file *f);
 int  mt_gguf_preload_pct(void);
