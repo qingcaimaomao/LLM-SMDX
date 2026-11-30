@@ -368,3 +368,16 @@ int mt_json_get_bool(const mt_json_value *v, const char *key, int *out){
     *out = x->u.boolean;
     return 1;
 }
+
+int mt_json_array_size(const mt_json_value *v, const char *key){
+    const mt_json_value *x = obj_get(v, key);
+    if(!x || x->type != JV_ARR) return -1;
+    if(x->u.arr.n > (size_t)INT_MAX) return -1;
+    return (int)x->u.arr.n;
+}
+
+const mt_json_value *mt_json_array_at(const mt_json_value *v, const char *key, int idx){
+    const mt_json_value *x = obj_get(v, key);
+    if(!x || x->type != JV_ARR || idx < 0 || (size_t)idx >= x->u.arr.n) return NULL;
+    return x->u.arr.items[idx];
+}

@@ -75,7 +75,7 @@ static void send_json(int fd, int code, const char *body){
 
  
 static int hdr_value(const char *req, int hdr_end, const char *name, char *out, size_t cap);
-static int authorized(const char *req, const char *path){
+static int authorized(const char *req, const char *query){
     if(!g_key || !g_key[0]) return 1;
     char hv[256];
     const char *he = strstr(req, "\r\n\r\n");
@@ -89,7 +89,7 @@ static int authorized(const char *req, const char *path){
             if(strlen(a) == strlen(g_key) && !memcmp(a, g_key, strlen(a))) return 1;
         }
     }
-    const char *q = strstr(path, "key=");
+    const char *q = query ? strstr(query, "key=") : NULL;
     if(q){
         q += 4;
         const char *e = q;
@@ -156,27 +156,34 @@ static void handle_conn(int fd){
     }
     if(total <= 0){ free(req); close(fd); return; }
     if(read_error){
-        send_json(fd, read_error, read_error == 413 ? "{\"error\":\"body too large\"}" :
-                  read_error == 431 ? "{\"error\":\"headers too large\"}" : "{\"error\":\"bad request\"}");
+        send_json(fd, read_error, read_error == 413 ? "{\"error\":{\"message\":\"body too large\"}}" :
+                  read_error == 431 ? "{\"error\":{\"message\":\"headers too large\"}}" : "{\"error\":{\"message\":\"bad request\"}}");
         free(req); close(fd); return;
     }
-    if(hdr_end <= 0){ send_json(fd, 400, "{\"error\":\"bad request\"}"); free(req); close(fd); return; }
+    if(hdr_end <= 0){ send_json(fd, 400, "{\"error\":{\"message\":\"bad request\"}}"); free(req); close(fd); return; }
     if(cl < 0){
-        if(strncmp(req, "POST ", 5) == 0){ send_json(fd, 411, "{\"error\":\"Content-Length required\"}"); free(req); close(fd); return; }
+        if(strncmp(req, "POST ", 5) == 0){ send_json(fd, 411, "{\"error\":{\"message\":\"Content-Length required\"}}"); free(req); close(fd); return; }
         cl = 0;
     }
-    if(total < hdr_end + (int)cl){ send_json(fd, 400, "{\"error\":\"truncated body\"}"); free(req); close(fd); return; }
+    if(total < hdr_end + (int)cl){ send_json(fd, 400, "{\"error\":{\"message\":\"truncated body\"}}"); free(req); close(fd); return; }
     req[total] = 0;
 
     char method[16] = {0}, path[256] = {0};
     if(sscanf(req, "%15s %255s", method, path) != 2){
-        send_json(fd, 400, "{\"error\":\"bad request line\"}"); free(req); close(fd); return;
+        send_json(fd, 400, "{\"error\":{\"message\":\"bad request line\"}}"); free(req); close(fd); return;
+    }
+
+    /* keep routing on the bare path, auth reads the query string */
+    char *query = NULL;
+    {
+        char *qm = strchr(path, '?');
+        if(qm){ *qm = 0; query = qm + 1; }
     }
 
     if(!strcmp(method, "GET") &&
        (!strcmp(path, "/model") || !strcmp(path, "/v1/models"))){
-        if(!authorized(req, path)){
-            send_json(fd, 401, "{\"error\":\"unauthorized: send Authorization: Bearer <key>\"}");
+        if(!authorized(req, query)){
+            send_json(fd, 401, "{\"error\":{\"message\":\"unauthorized: send Authorization: Bearer <key>\"}}");
             free(req); close(fd); return;
         }
         char body[4096];
@@ -225,50 +232,76 @@ static void handle_conn(int fd){
 
     if(!strcmp(method, "POST") &&
        (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/v1/completions"))){
-        if(!authorized(req, path)){
-            send_json(fd, 401, "{\"error\":\"unauthorized: send Authorization: Bearer <key>\"}");
+        if(!authorized(req, query)){
+            send_json(fd, 401, "{\"error\":{\"message\":\"unauthorized: send Authorization: Bearer <key>\"}}");
             free(req); close(fd); return;
         }
-        if(cl <= 0){ send_json(fd, 400, "{\"error\":\"empty body\"}"); free(req); close(fd); return; }
+        if(cl <= 0){ send_json(fd, 400, "{\"error\":{\"message\":\"empty body\"}}"); free(req); close(fd); return; }
         char *body = req + hdr_end;
         char jerr[128];
         mt_json_value *j = mt_json_parse(body, jerr, sizeof jerr);
-        if(!j){ send_json(fd, 400, "{\"error\":\"invalid JSON\"}"); free(req); close(fd); return; }
+        if(!j){ send_json(fd, 400, "{\"error\":{\"message\":\"invalid JSON\"}}"); free(req); close(fd); return; }
 
         const char *s = mt_json_get_last_string(j, "content");
         if(!s) s = mt_json_get_string(j, "prompt");
-        if(!s || !s[0]){
-            mt_json_free(j); send_json(fd, 400, "{\"error\":\"no prompt/content field\"}");
-            free(req); close(fd); return;
-        }
         char prompt[8192];
-        if(strlen(s) >= sizeof prompt){
-            mt_json_free(j); send_json(fd, 413, "{\"error\":\"prompt too large\"}");
+        int have_prompt = 0;
+        if(!s || !s[0]){
+            /* no plain content/prompt: flatten the conversation so history is kept */
+            int nmsg = mt_json_array_size(j, "messages");
+            size_t off = 0;
+            prompt[0] = 0;
+            for(int i = 0; i < nmsg; i++){
+                const mt_json_value *m = mt_json_array_at(j, "messages", i);
+                if(!m) continue;
+                const char *c = mt_json_get_string(m, "content");
+                if(!c || !c[0]) continue;
+                const char *r = mt_json_get_string(m, "role");
+                const char *tag = (!r || !strcmp(r, "user")) ? "user" :
+                                  !strcmp(r, "assistant") ? "assistant" :
+                                  !strcmp(r, "system") ? "system" : "user";
+                int w = snprintf(prompt + off, sizeof prompt - off, "%s: %s\n", tag, c);
+                if(w < 0 || (size_t)w >= sizeof prompt - off){
+                    mt_json_free(j); send_json(fd, 413, "{\"error\":{\"message\":\"prompt too large\"}}");
+                    free(req); close(fd); return;
+                }
+                off += (size_t)w;
+            }
+            have_prompt = (off > 0);
+        } else {
+            if(strlen(s) >= sizeof prompt){
+                mt_json_free(j); send_json(fd, 413, "{\"error\":{\"message\":\"prompt too large\"}}");
+                free(req); close(fd); return;
+            }
+            strcpy(prompt, s);
+            have_prompt = 1;
+        }
+        if(!have_prompt){
+            mt_json_free(j); send_json(fd, 400, "{\"error\":{\"message\":\"no prompt/content field\"}}");
             free(req); close(fd); return;
         }
-        strcpy(prompt, s);
 
         int stream = 0, sr = mt_json_get_bool(j, "stream", &stream);
-        if(sr < 0){ mt_json_free(j); send_json(fd, 400, "{\"error\":\"stream must be boolean\"}"); free(req); close(fd); return; }
-        if(stream){ mt_json_free(j); send_json(fd, 400, "{\"error\":\"streaming not supported here; use llm-smdx-http\"}"); free(req); close(fd); return; }
+        if(sr < 0){ mt_json_free(j); send_json(fd, 400, "{\"error\":{\"message\":\"stream must be boolean\"}}"); free(req); close(fd); return; }
+        if(stream){ mt_json_free(j); send_json(fd, 400, "{\"error\":{\"message\":\"streaming not supported here; use llm-smdx-http\"}}"); free(req); close(fd); return; }
 
         int max_new = 0;
         int mr = mt_json_get_int(j, "max_tokens", &max_new);
-        if(mr < 0){ mt_json_free(j); send_json(fd, 400, "{\"error\":\"max_tokens must be an integer\"}"); free(req); close(fd); return; }
+        if(mr < 0){ mt_json_free(j); send_json(fd, 400, "{\"error\":{\"message\":\"max_tokens must be an integer\"}}"); free(req); close(fd); return; }
         if(mr == 0){
             int npr = mt_json_get_int(j, "n_predict", &max_new);
-            if(npr < 0){ mt_json_free(j); send_json(fd, 400, "{\"error\":\"n_predict must be an integer\"}"); free(req); close(fd); return; }
+            if(npr < 0){ mt_json_free(j); send_json(fd, 400, "{\"error\":{\"message\":\"n_predict must be an integer\"}}"); free(req); close(fd); return; }
         }
         if(max_new <= 0) max_new = 512;
         if(max_new > 8192) max_new = 8192;
         mt_json_free(j);
 
         char *out = (char*)calloc(1, 1 << 16);
-        if(!out){ send_json(fd, 500, "{\"error\":\"oom\"}"); free(req); close(fd); return; }
+        if(!out){ send_json(fd, 500, "{\"error\":{\"message\":\"oom\"}}"); free(req); close(fd); return; }
         int ntok = 0;
         if(g_fn) ntok = g_fn(g_ud, prompt, max_new, out, 1 << 16);
         if(ntok < 0){
-            send_json(fd, 500, "{\"error\":\"generation failed (context full?)\"}");
+            send_json(fd, 500, "{\"error\":{\"message\":\"generation failed (context full?)\"}}");
             free(out); free(req); close(fd); return;
         }
 
@@ -278,27 +311,29 @@ static void handle_conn(int fd){
         json_escape(out, esc, 1 << 19);
 
         long now = (long)time(NULL);
+        /* hitting the token budget means truncated, not a natural stop */
+        const char *fin = (ntok >= max_new) ? "length" : "stop";
         if(!strcmp(path, "/v1/chat/completions")){
             snprintf(resp, 1 << 19,
                 "{\"id\":\"llm-smdx-chatcmpl-%ld\",\"object\":\"chat.completion\",\"created\":%ld,"
                 "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"message\":"
-                "{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"stop\"}],"
+                "{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"%s\"}],"
                 "\"usage\":{\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                now, now, esc, ntok, ntok);
+                now, now, esc, fin, ntok, ntok);
         } else {
             snprintf(resp, 1 << 19,
                 "{\"id\":\"llm-smdx-textcmpl-%ld\",\"object\":\"text_completion\",\"created\":%ld,"
                 "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"text\":\"%s\","
-                "\"finish_reason\":\"stop\"}],"
+                "\"finish_reason\":\"%s\"}],"
                 "\"usage\":{\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                now, now, esc, ntok, ntok);
+                now, now, esc, fin, ntok, ntok);
         }
         send_json(fd, 200, resp);
         free(esc); free(resp); free(out);
         free(req); close(fd); return;
     }
 
-    send_json(fd, 404, "{\"error\":\"use POST /v1/chat/completions or /v1/completions\"}");
+    send_json(fd, 404, "{\"error\":{\"message\":\"use POST /v1/chat/completions or /v1/completions\"}}");
     free(req);
     close(fd);
 }

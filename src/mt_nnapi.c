@@ -57,10 +57,9 @@ static int (*pEventFree)(ANeuralNetworksEvent *);
 static int (*pExecFree)(ANeuralNetworksExecution *);
 
 static int load_all(void){
-    if(g_lib) goto have_lib;    
+    if(g_lib) return 1;    
      
 
-have_lib:
     g_lib = dlopen("libneuralnetworks.so", RTLD_LAZY|RTLD_LOCAL);
     if(!g_lib) g_lib = dlopen("/system/lib64/libneuralnetworks.so", RTLD_LAZY|RTLD_LOCAL);
     if(!g_lib) g_lib = dlopen("/system/lib/libneuralnetworks.so", RTLD_LAZY|RTLD_LOCAL);

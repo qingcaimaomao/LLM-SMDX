@@ -118,8 +118,9 @@ static float *mt_prefill_run(mt_gguf_file *f, mt_cfg *cfg, mt_kv_cache *kv,
                              int max_batch, int ctx, float *prev_logits){
     float *logits = prev_logits;
     if(max_batch < 2) max_batch = 2;
+    int dropped = 0;
     for(int i = 0; i < n; ){
-        if(*pos >= ctx - 2) break;
+        if(*pos >= ctx - 2){ dropped = n - i; break; }
         int cnt = n - i;
         if(cnt > max_batch) cnt = max_batch;
         if(*pos + cnt > ctx - 2) cnt = ctx - 2 - *pos;
@@ -145,6 +146,9 @@ static float *mt_prefill_run(mt_gguf_file *f, mt_cfg *cfg, mt_kv_cache *kv,
             *pos += cnt; i += cnt;
         }
     }
+    if(dropped > 0)
+        fprintf(stderr, MTC_WARN "[ctx]" MTC_RST " prompt truncated: %d of %d tokens dropped (ctx=%d)\n",
+                dropped, n, ctx);
     return logits;
 }
 
@@ -169,11 +173,13 @@ static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int 
     if(!g || !text || max_new <= 0 || cap <= 0) return -1;
     if(max_new > g->n_predict) max_new = g->n_predict;
 
-    int u_ids[4096]; int n_u = 0;
-     
+    int idcap = g->ctx - 4;
+    if(idcap < 16) idcap = 16;
+    int *u_ids = (int*)malloc((size_t)idcap * sizeof(int)); int n_u = 0;
+    if(!u_ids) return -1;
 
-    #define MT_UID_PUSH(v) do{ if(n_u < 4095) u_ids[n_u++] = (v); }while(0)
-    #define MT_UID_ENC(str) do{ if(n_u < 4095) n_u += mt_bpe_encode(g->bpe, (str), u_ids + n_u, 4095 - n_u); }while(0)
+    #define MT_UID_PUSH(v) do{ if(n_u < idcap) u_ids[n_u++] = (v); }while(0)
+    #define MT_UID_ENC(str) do{ if(n_u < idcap) n_u += mt_bpe_encode(g->bpe, (str), u_ids + n_u, idcap - n_u); }while(0)
     if(g->use_chatml){
         MT_UID_PUSH(g->cfg->tok_im_start);
         MT_UID_ENC("user\n");
@@ -185,22 +191,23 @@ static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int 
     } else {
         char ub[4096];
         snprintf(ub, sizeof ub, "User: %s\nAssistant:", text);
-        n_u = mt_bpe_encode(g->bpe, ub, u_ids, 4095);
+        n_u = mt_bpe_encode(g->bpe, ub, u_ids, idcap);
     }
     #undef MT_UID_PUSH
     #undef MT_UID_ENC
-    if(n_u <= 0) return -1;
+    if(n_u <= 0){ free(u_ids); return -1; }
 
     pthread_mutex_lock(&g->lock);
 
      
     int room = g->ctx - 2 - *(g->pos) - n_u;
-    if(room < 8){ pthread_mutex_unlock(&g->lock); return -1; }
+    if(room < 8){ pthread_mutex_unlock(&g->lock); free(u_ids); return -1; }
 
     float *lg = mt_prefill_run(g->f, g->cfg, g->kv, u_ids, n_u, g->pos,
                                g->pb, g->ctx, *(g->logits));
     *(g->logits) = lg;
-    if(!lg){ pthread_mutex_unlock(&g->lock); return -1; }
+    if(!lg){ pthread_mutex_unlock(&g->lock); free(u_ids); return -1; }
+    free(u_ids);
 
     int n_out = 0, outn = 0;
     out[0] = 0;
@@ -440,12 +447,13 @@ int main(int argc, char **argv){
 
     mt_sampler s;
     mt_sampler_init(&s);
-    if(a.seed) s.rng = a.seed;
+    s.rng = a.seed ? a.seed : (unsigned)time(NULL);
     s.temperature = a.temp;
     s.top_k       = a.top_k;
     s.top_p       = a.top_p;
      
 
+    s.loop_guard = a.no_loop ? 0 : 1;
     s.repeat_penalty = a.repeat_penalty;
     s.repeat_last_n  = a.repeat_last_n;
 
@@ -454,14 +462,18 @@ int main(int argc, char **argv){
     const char *sys = a.system_prompt;
     int use_chatml = (cfg.tok_im_start >= 0 && cfg.tok_im_end >= 0);
     if(a.no_chatml) use_chatml = 0;
-    int sys_ids[1024];
+    int sys_cap = a.ctx - 8;
+    if(sys_cap < 64) sys_cap = 64;
+    if(sys_cap > 8192) sys_cap = 8192;
+    static int sys_ids[8192];   /* sys_cap is clamped to sizeof(sys_ids) below */
+    memset(sys_ids, 0, sizeof sys_ids);
     int n_sys = 0;
     if(sys && sys[0] && !a.no_system){
         if(use_chatml){
              
 
-#define SYS_PUSH(v) do{ if(n_sys < 1023) sys_ids[n_sys++] = (v); }while(0)
-#define SYS_ENC(s)  do{ if(n_sys < 1023) n_sys += mt_bpe_encode(bpe, (s), sys_ids + n_sys, 1023 - n_sys); }while(0)
+#define SYS_PUSH(v) do{ if(n_sys < sys_cap-1) sys_ids[n_sys++] = (v); }while(0)
+#define SYS_ENC(s)  do{ if(n_sys < sys_cap-1) n_sys += mt_bpe_encode(bpe, (s), sys_ids + n_sys, sys_cap-1 - n_sys); }while(0)
             SYS_PUSH(cfg.tok_im_start);
             SYS_ENC("system\n");
             SYS_ENC(sys);
@@ -472,7 +484,7 @@ int main(int argc, char **argv){
         } else {
             char buf[512];
             snprintf(buf, sizeof(buf), "%s\n\n", sys);
-            n_sys = mt_bpe_encode(bpe, buf, sys_ids, 1024);
+            n_sys = mt_bpe_encode(bpe, buf, sys_ids, sys_cap);
         }
     }
 
@@ -538,10 +550,12 @@ int main(int argc, char **argv){
      
     mt_shell_banner(&a, &cfg, cfg.vocab_size, f);
 
-    char line[4096];
+    char *line = NULL;
+    size_t line_cap = 0;
     while(1){
-        if(!fgets(line, sizeof(line), stdin)) break;
-        size_t L = strlen(line);
+        ssize_t got = getline(&line, &line_cap, stdin);
+        if(got < 0) break;
+        size_t L = (size_t)got;
         while(L>0 && (line[L-1]=='\n'||line[L-1]=='\r')) line[--L]=0;
         if(L==0){ mt_shell_prompt(); continue; }
         if(!strcmp(line,"/exit")||!strcmp(line,"/quit")) break;

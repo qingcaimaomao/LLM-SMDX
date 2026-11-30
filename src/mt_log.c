@@ -10,7 +10,7 @@ static mt_log_hook g_hook = NULL;
 void mt_log_set_hook(mt_log_hook fn){ g_hook = fn; }
 
 void mt_log_emit(const char *fmt, ...){
-    char buf[512];
+    char buf[4096];
     va_list ap; va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);

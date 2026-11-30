@@ -793,8 +793,9 @@ static float *gpt2_step_impl(mt_gguf_file *f, const mt_cfg *cfg,
         fprintf(stderr, "\n[gpt2] pos=%d top5:", pos);
         for(int i=0;i<5;i++) fprintf(stderr, " %d(%.2f)", top[i], logits[top[i]]);
          
-        fprintf(stderr, "  | eos=%d val=%.2f  h[0]=%.3f h[1]=%.3f\n", cfg->info.eos_id,
-                cfg->info.eos_id>=0 ? logits[cfg->info.eos_id] : 0.0f, h[0], h[1]);
+        if(cfg->n_embd >= 8)
+            fprintf(stderr, "  | eos=%d val=%.2f  h[0]=%.3f h[1]=%.3f\n", cfg->info.eos_id,
+                    cfg->info.eos_id>=0 ? logits[cfg->info.eos_id] : 0.0f, h[0], h[1]);
         (void)mx;
     }
     (void)_t0; (void)_t1;

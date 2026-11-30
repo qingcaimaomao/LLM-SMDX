@@ -52,8 +52,16 @@ struct mt_zip_writer {
     off_t     stream_crc_pos, stream_size_pos;
 };
 
-static void le16(FILE *f, uint16_t v){ fwrite(&v, 2, 1, f); }
-static void le32(FILE *f, uint32_t v){ fwrite(&v, 4, 1, f); }
+static void le16(FILE *f, uint16_t v){
+    unsigned char b[2];
+    for(int i=0;i<2;i++) b[i]=(unsigned char)(v >> (8*i));
+    fwrite(b, 1, 2, f);
+}
+static void le32(FILE *f, uint32_t v){
+    unsigned char b[4];
+    for(int i=0;i<4;i++) b[i]=(unsigned char)(v >> (8*i));
+    fwrite(b, 1, 4, f);
+}
 static void le64(FILE *f, uint64_t v){
     unsigned char b[8];
     for(int i=0;i<8;i++) b[i]=(unsigned char)(v >> (8*i));

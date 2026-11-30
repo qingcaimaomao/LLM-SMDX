@@ -7,7 +7,7 @@
 void mt_sampler_init(mt_sampler *s){
     s->temperature=0.8f; s->top_k=40; s->top_p=0.95f; s->rng=123456789u;
     s->repeat_penalty=1.0f; s->repeat_last_n=64;
-    s->hist_pos=0; s->hist_len=0;
+    s->hist_pos=0; s->hist_len=0; s->loop_guard=1;
 }
 
 void mt_sampler_push(mt_sampler *s, int tok){
@@ -17,16 +17,20 @@ void mt_sampler_push(mt_sampler *s, int tok){
 }
 
 int mt_sampler_is_loop(const mt_sampler *s){
+    if(!s || !s->loop_guard) return 0;
     if(s->hist_len < 48) return 0;
      
 
+    /* require three identical blocks in a row; comparing two blocks alone
+       flags legitimate enumeration ("list 1..N", counting, tables). */
     for(int p = 1; p <= 12; p++){
         if(s->hist_len < 3*p) continue;
         int ok = 1;
-        for(int i = 0; i < 2*p; i++){
-            int a = (s->hist_pos - 3*p + i + 256*2) % 256;
-            int b = (s->hist_pos - 3*p + i + p + 256*2) % 256;
-            if(s->hist[a] != s->hist[b]){ ok = 0; break; }
+        for(int i = 0; i < p; i++){
+            int a = (s->hist_pos - 3*p + i + 256*3) % 256;
+            int b = (s->hist_pos - 2*p + i + 256*3) % 256;
+            int c = (s->hist_pos -   p + i + 256*3) % 256;
+            if(s->hist[a] != s->hist[b] || s->hist[b] != s->hist[c]){ ok = 0; break; }
         }
         if(ok) return 1;
     }

@@ -60,6 +60,7 @@ void mt_args_help(void){
         "  " MT_O "-topp" MT_R " <f>        top-p sampling                         " MT_D "[default 0.95]" MT_R "\n"
         "  " MT_O "-n" MT_R " <N>           max new tokens                         " MT_D "[default 256]" MT_R "\n"
         "  " MT_O "-seed" MT_R " <N>        fixed RNG seed                         " MT_D "[default random]" MT_R "\n"
+        "  " MT_O "-no-loop" MT_R "      disable the repetitive-output stop\n"
         "\n" MT_S "PROMPT" MT_R "\n"
         "  " MT_O "-system" MT_R " <str>    custom system prompt\n"
         "  " MT_O "-no-system" MT_R "      skip system prompt\n"
@@ -114,6 +115,7 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         if(!strcmp(k,"-no-chatml")){ a->no_chatml=1; continue; }
         if(!strcmp(k,"-no-system")){ a->no_system=1; continue; }
         if(!strcmp(k,"-no-mmap")){ a->no_mmap=1; continue; }
+        if(!strcmp(k,"-no-loop")||!strcmp(k,"--no-loop")){ a->no_loop=1; continue; }
         if(!strcmp(k,"-mmap")){ a->no_mmap=0; continue; }
         if(!strcmp(k,"-dev")||!strcmp(k,"-debug")){ a->dev=1; continue; }
         if(!strcmp(k,"-http")){ a->http=1; continue; }

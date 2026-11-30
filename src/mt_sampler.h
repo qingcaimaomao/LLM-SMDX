@@ -13,6 +13,7 @@ typedef struct {
     int   hist[256];      
     int   hist_pos;
     int   hist_len;
+    int   loop_guard;     /* 0 disables the repetitive-output detector */
 } mt_sampler;
 
 void mt_sampler_init(mt_sampler *s);

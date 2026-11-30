@@ -577,7 +577,9 @@ int main(int argc, char **argv){
         for(int i = 0; i < nT; i++){
             FILE *sf = fopen(T[i].file, "rb");
             if(!sf){ fprintf(stderr, MT_E "error: " MT_R "reopen %s\n", T[i].file); fclose(of); return 1; }
-            fseek(sf, (long)T[i].begin, SEEK_SET);
+            if(fseeko(sf, (off_t)T[i].begin, SEEK_SET) != 0){
+                fprintf(stderr, MT_E "error: " MT_R "seek %s\n", T[i].file); fclose(sf); fclose(of); return 1;
+            }
             uint64_t raw = T[i].end - T[i].begin;
             if(raw == 0 || raw > (uint64_t)SIZE_MAX){
                 fprintf(stderr, MT_E "error: " MT_R "bad tensor size\n"); fclose(of); return 1;

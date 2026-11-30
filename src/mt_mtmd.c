@@ -565,7 +565,7 @@ mt_gguf_file *mt_mtmd_open(const char *path, int prefer_mmap){
     f->fd = -1;
     if(mt_gguf_parse_header(meta, (uint64_t)meta_len, f) != 0){
         mt_log_emit("[mtmd] meta.mtb parse failed\n");
-        free(meta); free(f); mt_zip_close(z); return NULL;
+        free(meta); mt_gguf_close(f); mt_zip_close(z); return NULL;
     }
      
 

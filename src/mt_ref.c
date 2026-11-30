@@ -791,6 +791,9 @@ static void mt_attn_run_slice(const mt_attn_slice *j){
 #if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR) && !defined(MT_ATTN_SCALAR)
          
 
+        /* the <32-wide tail accumulates in place, so o must start at zero */
+        for(int d = 0; d < hd; d++) o[d] = 0;
+
         for(int d0 = 0; d0 < hd; d0 += 32){
             int dn = hd - d0; if(dn > 32) dn = 32;
             float32x4_t c0=vdupq_n_f32(0.f), c1=vdupq_n_f32(0.f), c2=vdupq_n_f32(0.f), c3=vdupq_n_f32(0.f);

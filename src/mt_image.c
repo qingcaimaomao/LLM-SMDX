@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,12 +7,35 @@
 #include "mt_image.h"
 
  
+/* PPM header fields are whitespace separated and may carry # comments */
+static int ppm_int(FILE *f, int *out){
+    int c;
+    for(;;){
+        c = fgetc(f);
+        if(c == '#'){ while(c != EOF && c != '\n') c = fgetc(f); continue; }
+        if(c == EOF) return -1;
+        if(isspace(c)) continue;
+        break;
+    }
+    if(c < '0' || c > '9') return -1;
+    long v = 0;
+    while(c >= '0' && c <= '9'){
+        v = v * 10 + (c - '0');
+        if(v > 1000000000L) return -1;
+        c = fgetc(f);
+    }
+    if(c != EOF) ungetc(c, f);
+    *out = (int)v;
+    return 0;
+}
+
 static float *load_ppm(FILE *f, int *w, int *h){
     char magic[3] = {0};
     if(fscanf(f, "%2s", magic) != 1 || strcmp(magic, "P6")) return NULL;
     int maxv = 0;
-    if(fscanf(f, "%d %d %d", w, h, &maxv) != 3 || maxv <= 0) return NULL;
-    if(*w <= 0 || *h <= 0 || *w > 8192 || *h > 8192 || maxv > 65535) return NULL;
+    if(ppm_int(f, w) || ppm_int(f, h) || ppm_int(f, &maxv)) return NULL;
+    if(*w <= 0 || *h <= 0 || *w > 8192 || *h > 8192) return NULL;
+    if(maxv != 255) return NULL;   /* only 8-bit samples are handled */
     (void)fgetc(f);    
     size_t n = (size_t)(*w) * (size_t)(*h) * 3;
     unsigned char *buf = (unsigned char*)malloc(n);

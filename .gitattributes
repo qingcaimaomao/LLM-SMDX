@@ -11,4 +11,3 @@
 *.h text eol=lf
 *.comp linguist-language=C
 *.glsl linguist-language=GLSL
-tools/* linguist-vendored

@@ -29,6 +29,7 @@ typedef struct {
     int   mem_guard_mb;            
     int   http;                    
     int   no_error;                
+    int   no_loop;                 
     int   http_port;               
     const char *http_key;                                            
 } mt_cli_args;

@@ -83,11 +83,15 @@ int main(int argc, char **argv){
     if(!bpe){ fprintf(stderr, "error: tokenizer unreadable\n"); return 1; }
     mt_ref_set_threads(threads);
 
-    int ctx = cfg.n_pos > 0 && cfg.n_pos < 256 ? cfg.n_pos : 128;
+    int ctx = n_predict + 16;
+    if(cfg.n_pos > 0 && ctx > cfg.n_pos) ctx = cfg.n_pos;
+    if(ctx < 32) ctx = 32;
     mt_kv_cache *kv = mt_kv_create_typed_map(cfg.n_layers, ctx, cfg.kv_dim, kv_type,
                                             cfg.is_recr);
     if(!kv){ fprintf(stderr, "error: kv alloc\n"); return 1; }
 
+    /* the tower projects a single pooled vector (the class token), so exactly one
+       soft prompt embedding goes in; ntok only describes the patch grid */
     float *logits = mt_forward_step_emb(f, &cfg, kv, emb, 0);
     if(!logits){
         fprintf(stderr, "error: forward(emb) failed\n");
@@ -119,12 +123,12 @@ int main(int argc, char **argv){
         int best = 0;
         for(int v = 1; v < cfg.vocab_size; v++) if(logits[v] > logits[best]) best = v;
         if(best == eos) break;
-        char tb[8] = {0};
+        char tb[64] = {0};
         int nb = mt_bpe_token_to_bytes(bpe, best, tb, sizeof(tb));
         if(nb > 0){
              
 
-            static char pend[16]; static int npend = 0;
+            static char pend[256]; static int npend = 0;
             if(npend + nb > (int)sizeof pend){
                 fwrite(pend, 1, (size_t)npend, stdout); npend = 0;
             }
@@ -138,7 +142,8 @@ int main(int argc, char **argv){
         if(!logits){ fprintf(stderr, "error: forward(gen) failed\n"); break; }
     }
     (void)prev; (void)mid_cjk;
-    printf("\n  " C_D "[gen] %d tok, %d soft image token + %d text\n\n" C_T, n_out, 1, n_out);
+    printf("\n  " C_D "[gen] %d tok, 1 soft image token (%d patches) + %d text\n\n" C_T,
+           n_out, ntok, n_out);
 
     free(logits);
     mt_kv_free(kv); mt_bpe_free(bpe); mt_gguf_close(f); free(pix);
