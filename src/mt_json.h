@@ -13,7 +13,12 @@ void mt_json_free(mt_json_value *v);
 const char *mt_json_get_string(const mt_json_value *v, const char *key);
 const char *mt_json_get_last_string(const mt_json_value *v, const char *key);
 int mt_json_get_int(const mt_json_value *v, const char *key, int *out);
+int mt_json_get_number(const mt_json_value *v, const char *key, double *out);
 int mt_json_get_bool(const mt_json_value *v, const char *key, int *out);
+
+/* Scalar accessors for array elements (mt_json_array_at). */
+const char *mt_json_as_string(const mt_json_value *v);
+int mt_json_as_int(const mt_json_value *v, int *out);
 
 /* Array helpers: return -1/NULL when the key is missing or not an array. */
 int mt_json_array_size(const mt_json_value *v, const char *key);

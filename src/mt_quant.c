@@ -1396,7 +1396,7 @@ void mt_vec_dot_q3_K_q8_K_multi(const block_q3_K *w, const block_q8_K *const *av
                                 int nq, int nb, float *sumf){
     static const uint32_t kmask1 = 0x03030303;
     static const uint32_t kmask2 = 0x0f0f0f0f;
-    int8_t  aux8[QK_K];
+    int8_t  aux8[QK_K] = {0};   /* fully written below; zeroed to keep -Wmaybe-uninitialized quiet */
     int8_t  scales_i8[16];
     for(int q = 0; q < nq; q++) sumf[q] = 0.f;
     for(int i = 0; i < nb; i++){

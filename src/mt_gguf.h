@@ -81,6 +81,9 @@ int  mt_gguf_tensor_pread(mt_gguf_file *f, const mt_gguf_tensor_info *ti,
 void mt_gguf_dump(mt_gguf_file *f);
 int  mt_gguf_validate_tensor_layout(mt_gguf_file *f);
 
+/* Human readable reason for the last mt_gguf_open()/parse failure. */
+const char *mt_gguf_error(void);
+
 void mt_gguf_preload(mt_gguf_file *f);
 int  mt_gguf_preload_pct(void);
 #endif

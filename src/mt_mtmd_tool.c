@@ -70,10 +70,10 @@ static int cmd_info_gguf(const char *path){
     printf("%s\n", (kv && kv->value) ? (const char*)kv->value : "?");
     printf("\n\033[1;35m%-40s %-9s %s\033[0m\n", "TENSOR", "TYPE", "NE");
     int nbias = 0;
-    for(int i=0;i<f->tensor_count;i++){
+    for(uint64_t i=0;i<f->tensor_count;i++){
         mt_gguf_tensor_info *t = &f->tensors[i];
         printf("  %-40s %-9s [", t->name, type_name(t->type));
-        for(int d=0; d<t->n_dims && d<4; d++)
+        for(uint32_t d=0; d<t->n_dims && d<4u; d++)
             printf("%llu%s", (unsigned long long)t->dims[d], d+1<t->n_dims?",":"");
         printf("]\n");
         if(strstr(t->name, ".bias")) nbias++;

@@ -361,6 +361,26 @@ int mt_json_get_int(const mt_json_value *v, const char *key, int *out){
     return 1;
 }
 
+int mt_json_get_number(const mt_json_value *v, const char *key, double *out){
+    mt_json_value *x = obj_get(v, key);
+    if(!x) return 0;
+    if(x->type != JV_NUM || !isfinite(x->u.number)) return -1;
+    *out = x->u.number;
+    return 1;
+}
+
+const char *mt_json_as_string(const mt_json_value *v){
+    return (v && v->type == JV_STR) ? v->u.str : NULL;
+}
+
+int mt_json_as_int(const mt_json_value *v, int *out){
+    if(!v || v->type != JV_NUM) return -1;
+    if(v->u.number < (double)INT_MIN || v->u.number > (double)INT_MAX || floor(v->u.number) != v->u.number)
+        return -1;
+    *out = (int)v->u.number;
+    return 0;
+}
+
 int mt_json_get_bool(const mt_json_value *v, const char *key, int *out){
     mt_json_value *x = obj_get(v, key);
     if(!x) return 0;

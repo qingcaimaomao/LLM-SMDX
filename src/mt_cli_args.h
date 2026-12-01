@@ -1,6 +1,8 @@
 #ifndef MT_CLI_ARGS_H
 #define MT_CLI_ARGS_H
 
+#define MT_VERSION "11.87"
+
 typedef struct {
     const char *model_path;
     const char *system_prompt;
@@ -16,6 +18,7 @@ typedef struct {
     int   repeat_last_n;   
     int   think;          
     int   help;
+    int   version;
     int   verbose;
     int   force_f32;
     int   no_chatml;

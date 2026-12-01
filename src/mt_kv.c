@@ -277,58 +277,191 @@ float *mt_kv_layer_f32(mt_kv_cache *c, int layer, int is_v){
     return c->tmp + (is_v ? (size_t)c->max_ctx*c->kv_dim : 0);
 }
 
+/* ---- KV snapshot ----
+   v3 layout (all integers little-endian):
+     char magic[8] = "MTKVQ003"
+     u32 n_layers, max_ctx, kv_dim, n_slots, kv_type, n_used
+     u32 crc32(payload), u32 reserved
+     i32 layer_slot[n_layers]
+     payload: for each slot { k[0..n_used), v[0..n_used) }, row_bytes each
+   v2 (older builds) wrote the whole max_ctx and no checksum; it is still read. */
+
+static uint32_t kv_crc_tab[256];
+static void kv_crc_build(void){
+    for(uint32_t i = 0; i < 256; i++){
+        uint32_t c = i;
+        for(int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        kv_crc_tab[i] = c;
+    }
+}
+static uint32_t kv_crc(uint32_t c, const void *buf, size_t len){
+    static int built = 0;
+    if(!built){ kv_crc_build(); built = 1; }
+    const uint8_t *p = (const uint8_t*)buf;
+    for(size_t i = 0; i < len; i++) c = kv_crc_tab[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return c;
+}
+
+static void put_le32(uint8_t *p, uint32_t v){
+    p[0] = (uint8_t)(v); p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static uint32_t get_le32(const uint8_t *p){
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 typedef struct {
-    char magic[8];    
+    char magic[8];
     int  n_layers, max_ctx, kv_dim, n_used, n_slots, kv_type;
 } mt_kv_hdr;
 
 int mt_kv_save(mt_kv_cache *c, const char *path){
+    if(!c || !path || !c->k || !c->v) return -1;
+    int nused = c->n_used;
+    if(nused < 0) nused = 0;
+    if(nused > c->max_ctx) nused = c->max_ctx;
+    size_t rb = row_bytes(c);
+
     FILE *fp = fopen(path, "wb");
     if(!fp) return -1;
-    mt_kv_hdr h = {"MTKVQ002", c->n_layers, c->max_ctx, c->kv_dim,
-                   c->n_used, c->n_slots, c->kv_type};
-     
 
-    int ok = (fwrite(&h, sizeof(h), 1, fp) == 1);
-    if(ok && c->n_layers > 0)
-        ok = (fwrite(c->layer_slot, sizeof(int), (size_t)c->n_layers, fp) == (size_t)c->n_layers);
-    size_t n = (size_t)c->n_slots * c->max_ctx * row_bytes(c);
-    if(ok && n){
-        ok = (fwrite(c->k, 1, n, fp) == n) && (fwrite(c->v, 1, n, fp) == n);
+    uint32_t crc = 0xFFFFFFFFu;
+    for(int slot = 0; slot < c->n_slots; slot++){
+        const uint8_t *kb = (const uint8_t*)c->k + (size_t)slot * c->max_ctx * rb;
+        const uint8_t *vb = (const uint8_t*)c->v + (size_t)slot * c->max_ctx * rb;
+        crc = kv_crc(crc, kb, (size_t)nused * rb);
+        crc = kv_crc(crc, vb, (size_t)nused * rb);
     }
-    fclose(fp);
+    crc ^= 0xFFFFFFFFu;
+
+    uint8_t hdr[40];
+    memcpy(hdr, "MTKVQ003", 8);
+    put_le32(hdr +  8, (uint32_t)c->n_layers);
+    put_le32(hdr + 12, (uint32_t)c->max_ctx);
+    put_le32(hdr + 16, (uint32_t)c->kv_dim);
+    put_le32(hdr + 20, (uint32_t)c->n_slots);
+    put_le32(hdr + 24, (uint32_t)c->kv_type);
+    put_le32(hdr + 28, (uint32_t)nused);
+    put_le32(hdr + 32, crc);
+    put_le32(hdr + 36, 0);
+
+    int ok = (fwrite(hdr, 1, sizeof hdr, fp) == sizeof hdr);
+    if(ok){
+        for(int i = 0; i < c->n_layers && ok; i++){
+            uint8_t b[4]; put_le32(b, (uint32_t)c->layer_slot[i]);
+            ok = (fwrite(b, 1, 4, fp) == 4);
+        }
+    }
+    for(int slot = 0; slot < c->n_slots && ok; slot++){
+        const uint8_t *kb = (const uint8_t*)c->k + (size_t)slot * c->max_ctx * rb;
+        const uint8_t *vb = (const uint8_t*)c->v + (size_t)slot * c->max_ctx * rb;
+        size_t nb = (size_t)nused * rb;
+        if(nb){
+            ok = (fwrite(kb, 1, nb, fp) == nb) && (fwrite(vb, 1, nb, fp) == nb);
+        }
+    }
+    if(fclose(fp) != 0) ok = 0;
     if(!ok){ remove(path); return -1; }
     return 0;
 }
 
-int mt_kv_load(mt_kv_cache *c, const char *path){
-    FILE *fp = fopen(path, "rb");
-    if(!fp) return -1;
+static int kv_load_v2(mt_kv_cache *c, FILE *fp, const char *path){
     mt_kv_hdr h;
-    if(fread(&h, sizeof(h), 1, fp) != 1){ fclose(fp); return -1; }
-    if(memcmp(h.magic, "MTKVQ002", 8) != 0){ fclose(fp); return -1; }
-    if(h.n_layers != c->n_layers || h.max_ctx != c->max_ctx || h.kv_dim != c->kv_dim){
-        fclose(fp); return -2;
-    }
-     
-
-    if(h.n_used < 0 || h.n_used > h.max_ctx || h.kv_type != (uint32_t)c->kv_type){
-        fclose(fp); return -2;
-    }
-    int *slots = malloc((size_t)c->n_layers*sizeof(int));
-    if(!slots){ fclose(fp); return -1; }
-    if(fread(slots, sizeof(int), (size_t)c->n_layers, fp) != (size_t)c->n_layers
-       || h.n_slots != c->n_slots || memcmp(slots, c->layer_slot, (size_t)c->n_layers*sizeof(int))){
-        free(slots); fclose(fp); return -2;    
+    if(fread(&h, sizeof(h), 1, fp) != 1) return -1;
+    if(memcmp(h.magic, "MTKVQ002", 8) != 0) return -1;
+    if(h.n_layers != c->n_layers || h.max_ctx != c->max_ctx || h.kv_dim != c->kv_dim)
+        return -2;
+    if(h.n_used < 0 || h.n_used > h.max_ctx || h.kv_type != c->kv_type)
+        return -2;
+    int *slots = malloc((size_t)c->n_layers * sizeof(int));
+    if(!slots) return -1;
+    if(fread(slots, sizeof(int), (size_t)c->n_layers, fp) != (size_t)c->n_layers ||
+       h.n_slots != c->n_slots ||
+       memcmp(slots, c->layer_slot, (size_t)c->n_layers * sizeof(int)) != 0){
+        free(slots);
+        return -2;
     }
     free(slots);
-    size_t n = (size_t)c->n_slots * c->max_ctx * row_bytes(c);
-    if(n){
-        if(fread(c->k, 1, n, fp) != n){ fclose(fp); return -3; }
-        if(fread(c->v, 1, n, fp) != n){ fclose(fp); return -3; }
+
+    size_t rb = row_bytes(c);
+    size_t total = (size_t)c->n_slots * (size_t)c->max_ctx * rb;
+    if(total == 0){ c->n_used = 0; return 0; }
+    uint8_t *tmp = malloc(total * 2);
+    if(!tmp) return -1;
+    if(fread(tmp, 1, total, fp) != total || fread(tmp + total, 1, total, fp) != total){
+        free(tmp);
+        return -3;
     }
+    memcpy(c->k, tmp, total);          /* only after everything has been read */
+    memcpy(c->v, tmp + total, total);
+    free(tmp);
     c->n_used = h.n_used;
-    fclose(fp);
+    return 0;
+}
+
+int mt_kv_load(mt_kv_cache *c, const char *path){
+    if(!c || !path || !c->k || !c->v) return -1;
+    FILE *fp = fopen(path, "rb");
+    if(!fp) return -1;
+
+    char magic[8];
+    if(fread(magic, 1, 8, fp) != 8){ fclose(fp); return -1; }
+    if(memcmp(magic, "MTKVQ002", 8) == 0){
+        int rc = kv_load_v2(c, fp, path);
+        fclose(fp);
+        return rc;
+    }
+    if(memcmp(magic, "MTKVQ003", 8) != 0){ fclose(fp); return -4; }
+
+    uint8_t rest[32];
+    if(fread(rest, 1, sizeof rest, fp) != sizeof rest){ fclose(fp); return -3; }
+    uint32_t n_layers = get_le32(rest +  0), max_ctx = get_le32(rest +  4);
+    uint32_t kv_dim   = get_le32(rest +  8), n_slots = get_le32(rest + 12);
+    uint32_t kv_type  = get_le32(rest + 16), n_used  = get_le32(rest + 20);
+    uint32_t crc      = get_le32(rest + 24);
+
+    if((int)n_layers != c->n_layers || (int)max_ctx != c->max_ctx ||
+       (int)kv_dim != c->kv_dim || (int)n_slots != c->n_slots ||
+       (int)kv_type != c->kv_type) { fclose(fp); return -2; }
+    if(n_used > (uint32_t)c->max_ctx){ fclose(fp); return -2; }
+
+    int *slots = malloc((size_t)c->n_layers * sizeof(int));
+    if(!slots){ fclose(fp); return -1; }
+    for(int i = 0; i < c->n_layers; i++){
+        uint8_t b[4];
+        if(fread(b, 1, 4, fp) != 4){ free(slots); fclose(fp); return -3; }
+        slots[i] = (int)get_le32(b);
+    }
+    if(memcmp(slots, c->layer_slot, (size_t)c->n_layers * sizeof(int)) != 0){
+        free(slots); fclose(fp); return -2;
+    }
+    free(slots);
+
+    size_t rb = row_bytes(c);
+    size_t nb = (size_t)n_used * rb;
+    size_t total = nb * 2 * (size_t)c->n_slots;
+    if(total == 0){ c->n_used = (int)n_used; fclose(fp); return 0; }
+
+    uint8_t *tmp = malloc(total);
+    if(!tmp){ fclose(fp); return -1; }
+    if(fread(tmp, 1, total, fp) != total){ free(tmp); fclose(fp); return -3; }
+
+    uint32_t got = kv_crc(0xFFFFFFFFu, tmp, total) ^ 0xFFFFFFFFu;
+    if(got != crc){ free(tmp); fclose(fp); return -3; }
+
+    for(int slot = 0; slot < c->n_slots; slot++){
+        uint8_t *kd = (uint8_t*)c->k + (size_t)slot * c->max_ctx * rb;
+        uint8_t *vd = (uint8_t*)c->v + (size_t)slot * c->max_ctx * rb;
+        const uint8_t *ks = tmp + (size_t)slot * nb * 2;
+        const uint8_t *vs = ks + nb;
+        if(nb){
+            memcpy(kd, ks, nb);
+            memcpy(vd, vs, nb);
+        }
+    }
+    free(tmp);
+    c->n_used = (int)n_used;
     return 0;
 }
 

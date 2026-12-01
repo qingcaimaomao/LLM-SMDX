@@ -617,9 +617,9 @@ mt_gguf_file *mt_mtmd_open(const char *path, int prefer_mmap){
      
 
     int ent, nmlen, f_type, f_ndim, f_ne, f_off;
-    int probe_n = (int)(n < 6 ? n : 6);
-    int can104 = (64 + probe_n * 104 <= ml_len);
-    int can72  = (64 + probe_n * 72  <= ml_len);
+    int probe_n = (int)(n < 6u ? n : 6u);
+    int can104 = ((uint64_t)(64 + probe_n * 104) <= ml_len);
+    int can72  = ((uint64_t)(64 + probe_n * 72) <= ml_len);
     if(can72 && try_layout(ml, n, 72, 32)){
         ent = 72; nmlen = 32; f_type = 32; f_ndim = 36; f_ne = 40; f_off = 56;
     } else if(can104 && try_layout(ml, n, MTML_DIR_ENTRY, 64)){

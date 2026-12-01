@@ -194,7 +194,7 @@ int main(int argc, char **argv){
     int nl_len2 = 64, ft2 = 64, fn2 = 68, fne2 = 72, fo2 = 88;
     int ent2 = mt_mtml_layout(mh, tn, &nl_len2, &ft2, &fn2, &fne2, &fo2);
     long hdr_len = 64 + (long)tn*ent2;
-    if(hdr_len > probe_len){    
+    if(hdr_len > (long)probe_len){
         free(mh); close(rfd); free(meta); free(gt); mt_zip_close(z); return 1;
     }
     if(0){

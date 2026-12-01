@@ -101,7 +101,7 @@ Vulkan 后端使用 Vulkan 1.1 compute shader
 交互式 CLI
 
 ```sh
-./build/llm-smdx-cli -m model.gguf -ctx 2048 -kv f16
+./build/llm-smdx-cli -m model.gguf -ctx 2048            # KV 默认 f32，-kv f16 可省一半内存
 ```
 
 单次续写
@@ -113,7 +113,7 @@ Vulkan 后端使用 Vulkan 1.1 compute shader
 HTTP 服务
 
 ```sh
-./build/llm-smdx-http -m model.gguf -port 10250 -ctx 2048 -kv f16
+./build/llm-smdx-http -m model.gguf -port 10250 -ctx 2048 -kv f32   # 服务端 KV 默认 f16，内存紧张时可保持默认
 ```
 
 多模态输入
@@ -141,13 +141,25 @@ HTTP 服务
 
 测试条件
 - 模型 Qwen2.5-0.5B-Instruct Q4_K_M
-- KV cache f16
+- KV cache f32（默认）
 - 上下文 256
 - 生成 64 tokens
 - 温度 0
 
-- OPPO R15 普通版 / Helio P60 / 4 核 / 6GB 内存 / 无 GPU / 8.52 tok/s
-- x86_64 云主机 / Intel Xeon 6986P-C / 2 vCPU / 4GB 内存 / 无 GPU / 8.50 tok/s
+- OPPO R15 普通版 / Helio P60 / 4 核 / 6GB 内存 / 无 GPU / 8.52 tok/s(NEON)
+- x86_64 云主机 / AMD EPYC 9Y24 / 2 vCPU / 4GB 内存 / 无 GPU / 16.1 tok/s(AVX2 自动派发)
+
+## 构建选项
+
+```sh
+JOBS=4 ./build.sh            # 默认便携构建：-O3 -mtune=native，x86 运行时派发 AVX2
+MT_NATIVE=1 ./build.sh       # 加上 -march=native，只在本机运行
+MT_WARN=1 ./build.sh         # 打印编译告警详情（默认只汇总数量）
+MT_BIND=1 ./build.sh         # 运行时按核心序号分散绑核
+```
+
+x86_64 上 Q4_K / Q5_0 / Q6_K / Q4_0 / Q5_0 / Q8_0 点积与 f32 点积在运行时检测 AVX2，
+检测不到时自动回退到标量实现，同一份二进制可在老 CPU 上运行。ARM 走 NEON。
 
 ## 目录结构
 

@@ -1012,7 +1012,7 @@ static int mt_fast_output_q4(mt_gguf_file *f, mt_gguf_tensor_info *te,
             return 0;
         }
         double t0 = _now_ms();
-        mt_q4_build_ctx bctx = { src, cache, src_row, dst_row, n_embd, te->type, 0 };
+        mt_q4_build_ctx bctx = { src, cache, src_row, dst_row, n_embd, te->type, 0, 0, 0 };
         mt_ref_parallel(mt_q4_build_rows, &bctx, vocab);
         if(bctx.err){
             free(cache); f->q4_out_cache = NULL; f->q4_out_bytes = 0;

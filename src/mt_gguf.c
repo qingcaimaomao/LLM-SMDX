@@ -4,6 +4,8 @@
 #include "mt_quant.h"
 #include "mt_log.h"
 #include <stdio.h>
+#include <stdarg.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,18 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+
+static char g_gguf_err[256];
+
+static void gguf_set_err(const char *fmt, ...){
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(g_gguf_err, sizeof g_gguf_err, fmt, ap);
+    va_end(ap);
+}
+
+const char *mt_gguf_error(void){
+    return g_gguf_err[0] ? g_gguf_err : "unknown error";
+}
 
 static uint16_t rd_u16(const uint8_t *p){return (uint16_t)p[0]|((uint16_t)p[1]<<8);}
 static uint32_t rd_u32(const uint8_t *p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
@@ -97,7 +111,7 @@ static uint64_t mt_tensor_bytes(const mt_gguf_tensor_info *ti);
 static int mt_build_name_idx(mt_gguf_file *f);    
 
 mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
-     
+    g_gguf_err[0] = 0;
     {
         int t = open(path, O_RDONLY);
         if(t >= 0){
@@ -109,9 +123,13 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
             close(t);
         }
     }
-    int fd=open(path,O_RDONLY); if(fd<0){perror("open");return NULL;}
+    int fd=open(path,O_RDONLY); if(fd<0){
+        gguf_set_err("cannot open '%s': %s", path, strerror(errno));
+        return NULL;
+    }
     struct stat st;
     if(fstat(fd,&st)!=0 || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX){
+        gguf_set_err("cannot stat '%s': %s", path, strerror(errno));
         close(fd); return NULL;
     }
     uint64_t file_size=(uint64_t)st.st_size;
@@ -128,7 +146,10 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
              
 
             void *m=mmap(NULL,file_size,PROT_READ,MAP_SHARED,fd,0);
-            if(m==MAP_FAILED){perror("malloc/mmap");close(fd);return NULL;}
+            if(m==MAP_FAILED){
+                gguf_set_err("out of memory reading '%s'", path);
+                close(fd); return NULL;
+            }
             base=m;mmap_ok=1;
         }else{
              
@@ -136,7 +157,10 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
             size_t got=0;
             while(got<file_size){
                 ssize_t r=pread(fd,base+got,file_size-got,(off_t)got);
-                if(r<=0){perror("pread");free(base);close(fd);return NULL;}
+                if(r<=0){
+                    gguf_set_err("read error on '%s': %s", path, strerror(errno));
+                    free(base); close(fd); return NULL;
+                }
                 got+=(size_t)r;
             }
         }
@@ -156,6 +180,8 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
     return f;
 
 fail:
+    if(!g_gguf_err[0])
+        gguf_set_err("'%s' is not a valid GGUF file (corrupt or truncated)", path);
     mt_gguf_close(f); return NULL;
 }
 
@@ -164,12 +190,26 @@ fail:
 int mt_gguf_validate_tensor_layout(mt_gguf_file *f);
 
 int mt_gguf_parse_header(const uint8_t *base, uint64_t file_size, mt_gguf_file *f){
-    if(file_size<24||rd_u32(base)!=MT_GGUF_MAGIC)return -1;
+    if(file_size<24){
+        gguf_set_err("file is too small to be GGUF (%llu bytes)", (unsigned long long)file_size);
+        return -1;
+    }
+    if(rd_u32(base)!=MT_GGUF_MAGIC){
+        gguf_set_err("bad GGUF magic (not a GGUF/MTMD file)");
+        return -1;
+    }
     f->version=rd_u32(base+4);
     f->tensor_count=rd_u64(base+8);
     f->kv_count=rd_u64(base+16);
-    if(f->version < 2 || f->version > 3) return -1;
-    if(f->tensor_count > (1ULL << 20) || f->kv_count > (1ULL << 20)) return -1;
+    if(f->version < 2 || f->version > 3){
+        gguf_set_err("unsupported GGUF version %u (need 2 or 3)", f->version);
+        return -1;
+    }
+    if(f->tensor_count > (1ULL << 20) || f->kv_count > (1ULL << 20)){
+        gguf_set_err("implausible header counts (%llu tensors, %llu metadata)",
+                     (unsigned long long)f->tensor_count, (unsigned long long)f->kv_count);
+        return -1;
+    }
     uint64_t remain = file_size - 24;
     if(f->kv_count > remain / 13 + 1 || f->tensor_count > remain / 24 + 1) return -1;
     uint64_t pos=24;

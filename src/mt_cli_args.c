@@ -20,7 +20,7 @@ void mt_args_default(mt_cli_args *a){
     a->n_predict    = 256;   
     a->repeat_penalty = 1.1f;
     a->repeat_last_n  = 64;
-    a->prefill_batch = 16;
+    a->prefill_batch = 32;
     a->think        = 0;
     a->http         = 0;
     a->no_error     = 0;
@@ -45,7 +45,7 @@ void mt_args_help(void){
         "\n" MT_S "PERFORMANCE" MT_R "\n"
         "  " MT_O "-t" MT_R " <N>           CPU threads                            " MT_D "[default 4]" MT_R "\n"
         "  " MT_O "-ctx" MT_R " <N>         context window, tokens                  " MT_D "[default 2048]" MT_R "\n"
-        "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default 16]" MT_R "\n"
+        "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default 32]" MT_R "\n"
         "  " MT_O "-no-mmap" MT_R "       load weights into heap, skip page cache\n"
         "\n" MT_S "BACKENDS" MT_R "\n"
         "  " MT_O "-gpu" MT_R " <N>         offload N layers to GPU backend         " MT_D "[default 0]" MT_R "\n"
@@ -109,6 +109,7 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
     for(int i=1;i<argc;i++){
         const char *k = argv[i];
         if(!strcmp(k,"-h")||!strcmp(k,"--help")){ a->help=1; continue; }
+        if(!strcmp(k,"--version")){ a->version=1; continue; }
         if(!strcmp(k,"-think")){ a->think=1; continue; }
         if(!strcmp(k,"-v")){ a->verbose=1; continue; }
         if(!strcmp(k,"-f32")){ a->force_f32=1; continue; }
@@ -199,7 +200,7 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         }
         else { fprintf(stderr,"unknown arg: %s\n",k); return -1; }
     }
-    if(a->help) return 0;
+    if(a->help || a->version) return 0;
     if(a->http_key && a->http_key[0]) a->http = 1;
     if(!a->model_path){ fprintf(stderr,"-m <model.gguf> required\n"); return -1; }
     if(a->ctx < 8 || a->ctx > 65536){ fprintf(stderr,"-ctx must be 8..65536\n"); return -1; }

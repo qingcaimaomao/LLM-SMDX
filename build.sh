@@ -164,7 +164,14 @@ fi
 [ -n "${CC:-}" ] || die "no C compiler found"
 command -v "$CC" >/dev/null 2>&1 || die "CC=$CC is not executable"
 
-CFLAGS="${CFLAGS:--O3 -march=native -funroll-loops -std=gnu11 -Wall}"
+# Default to the local tuning only: -march=native produces binaries that can
+# SIGILL on a different machine. Set MT_NATIVE=1 for a host-specific build.
+if [ "${MT_NATIVE:-0}" = "1" ]; then
+    ARCH_FLAGS="-march=native"
+else
+    ARCH_FLAGS="-mtune=native"
+fi
+CFLAGS="${CFLAGS:--O3 $ARCH_FLAGS -funroll-loops -std=gnu11 -Wall -Wextra -Wno-unused-parameter}"
 LDFLAGS="${LDFLAGS:-}"
 
 header_ok() {
@@ -373,7 +380,8 @@ fi
 
 COMMON_SRCS="src/mt_gguf.c src/mt_quant.c src/mt_ref.c src/mt_forward.c src/mt_kv.c \
     src/mt_sampler.c src/mt_bpe.c src/mt_neon.c src/mt_family.c src/mt_log.c \
-    src/mt_zip.c src/mt_mtmd.c src/mt_json.c src/mt_npu.c src/mt_nnapi.c $GPU_SRC"
+    src/mt_zip.c src/mt_mtmd.c src/mt_json.c src/mt_npu.c src/mt_nnapi.c \
+    src/mt_simd_x86.c $GPU_SRC"
 CLI_SRCS="src/mt_cli_args.c src/mt_cli_shell.c src/mt_llm_cli.c src/mt_cli_http.c"
 EXTRA_SRCS="src/mt_http.c src/mt_completion.c src/mt_mtmd_tool.c \
     src/mt_mtmd_unpack.c src/mt_weight.c src/mt_quantize.c \
@@ -422,6 +430,7 @@ done
 rm -f "$tmpdir/fail"
 : > "$tmpdir/fail"
 echo "[build] $(echo $BUILD_SRCS | wc -w) objects to compile, $REUSE reused, -j$JOBS"
+[ "${MT_NATIVE:-0}" = "1" ] || echo "[build] portable build (-mtune=native); MT_NATIVE=1 for -march=native"
 
 n=0
 for src in $BUILD_SRCS; do
@@ -445,6 +454,20 @@ if [ -s "$tmpdir/fail" ]; then
         tail -n 30 "$tmpdir/$(basename "$(obj_of "$src")").log" >&2 || true
     done < "$tmpdir/fail"
     die "compile failed"
+fi
+
+# Surface warnings instead of hiding them in per-object logs.
+NWARN=0
+for src in $BUILD_SRCS; do
+    log="$tmpdir/$(basename "$(obj_of "$src")").log"
+    if [ -s "$log" ]; then
+        c=$(grep -c "warning:" "$log" 2>/dev/null || true)
+        NWARN=$((NWARN + ${c:-0}))
+        if [ "${MT_WARN:-0}" = "1" ]; then cat "$log" >&2; fi
+    fi
+done
+if [ "$NWARN" -gt 0 ]; then
+    echo "[build] $NWARN compiler warning(s); MT_WARN=1 ./build.sh to print them" >&2
 fi
 
 objs_of() {

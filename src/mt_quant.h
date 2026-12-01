@@ -239,4 +239,15 @@ float mt_vec_dot_q5_0_q8_0_neon(const block_q5_0 *w, const block_q8_0 *a, int nb
 #endif
 float mt_vec_dot_q8_0_q8_0(const block_q8_0 *w, const block_q8_0 *a, int nb);
 
+/* x86-64 AVX2 kernels (mt_simd_x86.c). Selected at runtime when the CPU has
+   AVX2; the implementations live in a separate TU so the rest of the build
+   stays portable. Non-x86 builds provide stubs that are never called. */
+int   mt_x86_avx2(void);
+float mt_vec_dot_q4_K_q8_K_avx2(const block_q4_K *w, const block_q8_K *a, int nb);
+float mt_vec_dot_q6_K_q8_K_avx2(const block_q6_K *w, const block_q8_K *a, int nb);
+float mt_vec_dot_q8_0_q8_0_avx2(const block_q8_0 *w, const block_q8_0 *a, int nb);
+float mt_vec_dot_q4_0_q8_0_avx2(const block_q4_0 *w, const block_q8_0 *a, int nb);
+float mt_vec_dot_q5_0_q8_0_avx2(const block_q5_0 *w, const block_q8_0 *a, int nb);
+float mt_dot_f32_avx2(const float *a, const float *b, int n);
+
 #endif

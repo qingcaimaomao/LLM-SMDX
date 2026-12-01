@@ -100,7 +100,7 @@ The Vulkan backend uses Vulkan 1.1 compute shaders
 Interactive CLI
 
 ```sh
-./build/llm-smdx-cli -m model.gguf -ctx 2048 -kv f16
+./build/llm-smdx-cli -m model.gguf -ctx 2048            # KV defaults to f32; -kv f16 halves memory
 ```
 
 One-shot completion
@@ -112,7 +112,7 @@ One-shot completion
 HTTP server
 
 ```sh
-./build/llm-smdx-http -m model.gguf -port 10250 -ctx 2048 -kv f16
+./build/llm-smdx-http -m model.gguf -port 10250 -ctx 2048 -kv f32   # server KV defaults to f16
 ```
 
 Multimodal input
@@ -140,13 +140,26 @@ All build artifacts use lowercase names
 
 Test setup
 - Model Qwen2.5-0.5B-Instruct Q4_K_M
-- KV cache f16
+- KV cache f32 (default)
 - Context 256
 - 64 generated tokens
 - Temperature 0
 
-- OPPO R15 standard edition / Helio P60 / 4 cores / 6GB RAM / no GPU / 8.52 tok/s
-- x86_64 cloud host / Intel Xeon 6986P-C / 2 vCPU / 4GB RAM / no GPU / 8.50 tok/s
+- OPPO R15 standard edition / Helio P60 / 4 cores / 6GB RAM / no GPU / 8.52 tok/s (NEON)
+- x86_64 cloud host / AMD EPYC 9Y24 / 2 vCPU / 4GB RAM / no GPU / 16.1 tok/s (portable build, runtime AVX2 dispatch)
+
+## Build options
+
+```sh
+JOBS=4 ./build.sh            # portable default: -O3 -mtune=native, runtime AVX2 dispatch
+MT_NATIVE=1 ./build.sh       # add -march=native, host-only binary
+MT_WARN=1 ./build.sh         # print compiler warnings (default is a count only)
+MT_BIND=1 ./build.sh         # spread worker threads across cores by index
+```
+
+On x86_64 the quantized dot products (Q4_K / Q5_0 / Q6_K / Q4_0 / Q8_0) and the f32 dot
+product pick AVX2 at runtime and fall back to scalar kernels when it is unavailable, so one
+binary runs on old CPUs. ARM uses NEON.
 
 ## Layout
 

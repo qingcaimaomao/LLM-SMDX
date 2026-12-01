@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <pthread.h>
 
 #include "mt_gguf.h"
 #include "mt_forward.h"
@@ -31,6 +32,9 @@ static mt_bpe        *g_bpe = NULL;
 static mt_sampler     g_s;
 static int g_ctx = 2048;
 static int g_max_tokens = 512;
+static float g_def_temp = 0.7f;
+static int   g_def_topk = 40;
+static float g_def_topp = 0.9f;
  
 
 static int *g_cache_ids = NULL;   /* g_ctx entries, allocated in main() */
@@ -66,8 +70,12 @@ static void json_escape(const char *s, char *out, int cap){
     out[n] = 0;
 }
 
+static pthread_mutex_t g_gen_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int    g_busy = 0;
+
 static int  utf8_cut(const char *b, int n);
-static void send_chunk(int fd, const char *data, int len);
+static int  send_chunk(int fd, const char *data, int len);
+static int  send_all(int fd, const char *buf, int len);
 
 /* ---- prompt building (token level, keeps special tokens exact) ---- */
 
@@ -177,9 +185,68 @@ static int prompt_ids(mt_json_value *j, mt_ids *a){
     return 0;
 }
 
-/* Returns generated token count; finish=0 stop, 1 length. */
+/* Longest suffix of s[0..n) that is a proper prefix of a stop string.
+   Those bytes must not be streamed yet: a stop sequence may still complete. */
+static int stop_holdback(const char *s, int n, const char *const *stops, int ns){
+    int best = 0;
+    if(!stops || ns <= 0) return 0;
+    for(int i = 0; i < ns; i++){
+        const char *st = stops[i];
+        int sl = st ? (int)strlen(st) : 0;
+        if(sl <= 1) continue;
+        int maxk = sl - 1;
+        if(maxk > n) maxk = n;
+        for(int k = maxk; k > best; k--){
+            if(memcmp(s + n - k, st, (size_t)k) == 0){ best = k; break; }
+        }
+    }
+    return best;
+}
+
+/* Emit text as one or more SSE data events. Returns 0, or -1 if the peer is gone. */
+static int sse_text(int fd, int is_chat, const char *s, int n){
+    int off = 0;
+    while(off < n){
+        int take = n - off;
+        if(take > 512) take = 512;
+        int cut = utf8_cut(s + off, take);
+        if(cut <= 0) break;
+        char esc[3400];
+        char ev[4000];
+        json_escape(s + off, esc, (int)sizeof esc);
+        int el;
+        if(is_chat)
+            el = snprintf(ev, sizeof ev,
+                "data: {\"id\":\"chatcmpl-mt\",\"object\":\"chat.completion.chunk\","
+                "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
+                "\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n", esc);
+        else
+            el = snprintf(ev, sizeof ev,
+                "data: {\"id\":\"cmpl-mt\",\"object\":\"text_completion\","
+                "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
+                "\"text\":\"%s\",\"finish_reason\":null}]}\n\n", esc);
+        if(el <= 0 || el >= (int)sizeof ev) el = (int)sizeof ev - 1;
+        if(send_chunk(fd, ev, el) != 0) return -1;
+        off += cut;
+    }
+    return 0;
+}
+
+static void send_sse_error(int fd, const char *msg){
+    char ev[512];
+    int n = snprintf(ev, sizeof ev,
+                     "data: {\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\"}}\n\n",
+                     msg ? msg : "error");
+    send_chunk(fd, ev, n);
+    send_chunk(fd, "data: [DONE]\n\n", (int)sizeof("data: [DONE]\n\n") - 1);
+    send_all(fd, "0\r\n\r\n", 5);   /* terminate the chunked body */
+}
+
+/* Returns generated token count; finish=0 stop, 1 length, -1..-3 errors. */
 static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, int max_tokens,
-                           int *prompt_n, int *finish, int sfd){
+                           int *prompt_n, int *finish, int sfd, mt_sampler *samp,
+                           const char *const *stops, int n_stops, int *client_gone,
+                           int *truncated_out){
     mt_ids ids = {NULL, 0};
     int pr = prompt_ids(j, &ids);
     if(pr != 0){
@@ -207,6 +274,8 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
                 head, tail, dropped);
     }
 
+    if(truncated_out) *truncated_out = trunc;
+
     int common = 0;
     while(common < n && common < g_cache_n && iv[common] == g_cache_ids[common]) common++;
     if(common > g_ctx - 2) common = g_ctx - 2;
@@ -223,6 +292,7 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
         if(bn <= 0) break;
         if(logits) free(logits);
         logits = mt_forward_batch(g_f, &g_cfg, g_kv, iv + i, bn, pos);
+        if(logits) pb = 32;
         if(!logits){ free(iv); return -1; }
         pos += bn;
         i += bn;
@@ -235,44 +305,63 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
 
     int eos = g_cfg.info.eos_id;
     int *gen = (int*)malloc((size_t)max_tokens * sizeof(int));
-    int gn = 0;
     if(!gen){ free(iv); free(logits); return -1; }
 
-    char pend[512]; int pn = 0;
+    size_t tcap = 4096, tlen = 0, sent = 0;
+    char *txt = (char*)malloc(tcap);
+    if(!txt){ free(gen); free(iv); free(logits); return -1; }
+    txt[0] = 0;
+
     long t0 = now_ms();
-    int why = 1;                       /* 1 = length unless we hit EOS */
+    int why = 1;                       /* 1 = length unless we hit EOS/stop */
+    int gn = 0, stop_hit = 0, gone = 0;
     for(int k = 0; k < max_tokens; k++){
         if(pos >= g_ctx - 1) break;
-        int tok = mt_sample(logits, g_cfg.vocab_size, &g_s);
+        int tok = mt_sample(logits, g_cfg.vocab_size, samp);
+        if(tok < 0){ why = 0; break; }
         if(tok == eos){ why = 0; break; }
         gen[gn++] = tok;
+        mt_sampler_push(samp, tok);
 
-        if(sfd > 0){
-            int nb = mt_bpe_token_to_bytes(g_bpe, tok, pend + pn, 512 - pn);
-            if(nb > 0){
-                pn += nb;
-                int cut = utf8_cut(pend, pn);
-                if(cut > 0){
-                    char esc[600];
-                    json_escape(pend, esc, (int)sizeof esc);
-                    char ev[1024];
-                    int el;
-                    if(is_chat)
-                        el = snprintf(ev, sizeof ev,
-                            "data: {\"id\":\"chatcmpl-mt\",\"object\":\"chat.completion.chunk\","
-                            "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
-                            "\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n", esc);
-                    else
-                        el = snprintf(ev, sizeof ev,
-                            "data: {\"id\":\"cmpl-mt\",\"object\":\"text_completion\","
-                            "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
-                            "\"text\":\"%s\",\"finish_reason\":null}]}\n\n", esc);
-                    send_chunk(sfd, ev, el);
-                    memmove(pend, pend + cut, (size_t)(pn - cut));
-                    pn -= cut;
-                }
+        char tb[64];
+        int nb = mt_bpe_token_to_bytes(g_bpe, tok, tb, (int)sizeof tb);
+        if(nb > 0){
+            if(tlen + (size_t)nb + 1 > tcap){
+                size_t nc = tcap * 2 + (size_t)nb;
+                char *nt = (char*)realloc(txt, nc);
+                if(!nt){ gone = 1; break; }
+                txt = nt; tcap = nc;
+            }
+            memcpy(txt + tlen, tb, (size_t)nb);
+            tlen += (size_t)nb;
+            txt[tlen] = 0;
+        }
+
+        int cut_at = -1;
+        for(int si = 0; si < n_stops; si++){
+            const char *st = stops[si];
+            if(!st || !st[0]) continue;
+            char *p = strstr(txt, st);
+            if(p){
+                int q = (int)(p - txt);
+                if(cut_at < 0 || q < cut_at) cut_at = q;
             }
         }
+        if(cut_at >= 0){ tlen = (size_t)cut_at; txt[tlen] = 0; stop_hit = 1; why = 0; }
+
+        if(sfd > 0){
+            size_t target = tlen;
+            if(!stop_hit){
+                int hb = stop_holdback(txt, (int)tlen, stops, n_stops);
+                target = ((size_t)hb < target) ? target - (size_t)hb : 0;
+            }
+            if(target > sent){
+                if(sse_text(sfd, is_chat, txt + sent, (int)(target - sent)) != 0) gone = 1;
+                else sent = target;
+            }
+        }
+        if(gone) break;
+        if(stop_hit) break;
 
         if(logits) free(logits);
         logits = mt_forward_step(g_f, &g_cfg, g_kv, tok, pos);
@@ -281,25 +370,11 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
         if(k == max_tokens - 1) why = 1;
     }
     long t1 = now_ms();
+    if(gone && client_gone) *client_gone = 1;
     if(finish) *finish = why;
 
-    if(sfd > 0){
-        if(pn > 0){
-            char esc[600]; json_escape(pend, esc, (int)sizeof esc);
-            char ev[1024];
-            int el;
-            if(is_chat)
-                el = snprintf(ev, sizeof ev,
-                    "data: {\"id\":\"chatcmpl-mt\",\"object\":\"chat.completion.chunk\","
-                    "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
-                    "\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n", esc);
-            else
-                el = snprintf(ev, sizeof ev,
-                    "data: {\"id\":\"cmpl-mt\",\"object\":\"text_completion\","
-                    "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
-                    "\"text\":\"%s\",\"finish_reason\":null}]}\n\n", esc);
-            send_chunk(sfd, ev, el);
-        }
+    if(sfd > 0 && !gone){
+        if(sent < tlen) sse_text(sfd, is_chat, txt + sent, (int)(tlen - sent));
         char fin[256];
         int fl = is_chat
             ? snprintf(fin, sizeof fin,
@@ -308,28 +383,29 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
             : snprintf(fin, sizeof fin,
                 "data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"%s\"}]}\n\n",
                 why ? "length" : "stop");
-        send_chunk(sfd, fin, fl);
-        send_chunk(sfd, "data: [DONE]\n\n", 16);
+        if(send_chunk(sfd, fin, fl) == 0){
+            /* 14 bytes: "data: [DONE]\n\n" without the terminating NUL */
+            send_chunk(sfd, "data: [DONE]\n\n", (int)sizeof("data: [DONE]\n\n") - 1);
+        }
     }
 
-    char *s = mt_bpe_decode(g_bpe, gen, gn);
-    if(s){
-        snprintf(out, cap, "%s", s);
-        free(s);
-    } else out[0] = 0;
+    snprintf(out, (size_t)cap, "%s", txt);
 
     if(prompt_n) *prompt_n = n;
 
-    memcpy(g_cache_ids, iv, (size_t)n * sizeof(int));
-    g_cache_n = n;
-    for(int i = 0; i < gn && n + i < g_ctx - 1; i++){
-        g_cache_ids[n + i] = gen[i];
-        g_cache_n = n + i + 1;
+    if(!gone){
+        memcpy(g_cache_ids, iv, (size_t)n * sizeof(int));
+        g_cache_n = n;
+        for(int i = 0; i < gn && n + i < g_ctx - 1; i++){
+            g_cache_ids[n + i] = gen[i];
+            g_cache_n = n + i + 1;
+        }
     }
-    fprintf(stderr, "[http] prompt=%d (cached %d) gen=%d%s  %.0fms  %.2f tok/s\n",
-            n, common, gn, trunc ? " [truncated]" : "",
+    fprintf(stderr, "[http] prompt=%d (cached %d) gen=%d%s%s  %.0fms  %.2f tok/s\n",
+            n, common, gn, trunc ? " [truncated]" : "", gone ? " [client-gone]" : "",
             (double)(t1-t0), gn > 0 ? gn*1000.0/(double)(t1-t0) : 0.0);
 
+    free(txt);
     free(gen);
     free(logits);
     free(iv);
@@ -339,13 +415,14 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
  
 /* 我是茶壶，你有茶叶吗？ */
 
-static void send_all(int fd, const char *buf, int len){
+static int send_all(int fd, const char *buf, int len){
     while(len > 0){
-        ssize_t w = send(fd, buf, (size_t)len, 0);
+        ssize_t w = send(fd, buf, (size_t)len, MSG_NOSIGNAL);
         if(w < 0 && errno == EINTR) continue;
-        if(w <= 0) return;
+        if(w <= 0) return -1;
         buf += w; len -= (int)w;
     }
+    return 0;
 }
 
  
@@ -365,12 +442,14 @@ static int utf8_cut(const char *b, int n){
     return 0;
 }
 
-static void send_chunk(int fd, const char *data, int len){
+static int send_chunk(int fd, const char *data, int len){
+    if(len <= 0) return 0;
     char sz[32];
     snprintf(sz, sizeof sz, "%x\r\n", (unsigned)len);
-    send_all(fd, sz, (int)strlen(sz));
-    send_all(fd, data, len);
-    send_all(fd, "\r\n", 2);
+    if(send_all(fd, sz, (int)strlen(sz)) != 0) return -1;
+    if(send_all(fd, data, len) != 0) return -1;
+    if(send_all(fd, "\r\n", 2) != 0) return -1;
+    return 0;
 }
 
 /* 我不能处理你的AI模型，因为我是个茶壶 */
@@ -513,8 +592,8 @@ static int handle_one(int fd){
         if(!strcmp(path, "/health") || !strcmp(path, "/")){
             char body[512];
             snprintf(body, sizeof body,
-                     "{\"status\":\"ok\",\"model\":\"%s\",\"ctx\":%d,\"engine\":\"LLM-SMDX\"}",
-                     "LLM-SMDX", g_ctx);
+                     "{\"status\":\"ok\",\"model\":\"%s\",\"ctx\":%d,\"engine\":\"LLM-SMDX\",\"busy\":%s}",
+                     "LLM-SMDX", g_ctx, g_busy ? "true" : "false");
             respond(fd, 200, "application/json", body);
         } else if(!strcmp(path, "/v1/models")){
             if(!http_authorized(req, hdr_end, query)){ send_error(fd, 401, "unauthorized"); free(req); return 0; }
@@ -551,6 +630,42 @@ static int handle_one(int fd){
     int stream = 0, br = mt_json_get_bool(j, "stream", &stream);
     if(br < 0){ mt_json_free(j); send_error(fd, 400, "stream must be boolean"); free(req); return 0; }
 
+    /* per-request sampling parameters (OpenAI compatible) */
+    mt_sampler samp = g_s;
+    double dv = 0;
+    int nr = mt_json_get_number(j, "temperature", &dv);
+    if(nr < 0 || (nr > 0 && (dv < 0.0 || dv > 2.0))){
+        mt_json_free(j); send_error(fd, 400, "temperature must be a number in [0,2]"); free(req); return 0;
+    }
+    if(nr > 0) samp.temperature = (float)dv;
+    nr = mt_json_get_number(j, "top_p", &dv);
+    if(nr < 0 || (nr > 0 && (dv <= 0.0 || dv > 1.0))){
+        mt_json_free(j); send_error(fd, 400, "top_p must be a number in (0,1]"); free(req); return 0;
+    }
+    if(nr > 0) samp.top_p = (float)dv;
+    int iv = 0;
+    nr = mt_json_get_int(j, "top_k", &iv);
+    if(nr < 0 || (nr > 0 && (iv < 0 || iv > 100000))){
+        mt_json_free(j); send_error(fd, 400, "top_k must be a non-negative integer"); free(req); return 0;
+    }
+    if(nr > 0) samp.top_k = iv;
+    nr = mt_json_get_int(j, "seed", &iv);
+    if(nr < 0){ mt_json_free(j); send_error(fd, 400, "seed must be an integer"); free(req); return 0; }
+    if(nr > 0) samp.rng = (unsigned)iv ? (unsigned)iv : 1u;
+
+    const char *stopv[4]; int nstop = 0;
+    {
+        const char *one = mt_json_get_string(j, "stop");
+        if(one && one[0]) stopv[nstop++] = one;
+        else {
+            int na = mt_json_array_size(j, "stop");
+            for(int i = 0; i < na && nstop < 4; i++){
+                const char *s = mt_json_as_string(mt_json_array_at(j, "stop", i));
+                if(s && s[0]) stopv[nstop++] = s;
+            }
+        }
+    }
+
     int sfd = -1;
     if(stream){
         sfd = fd;
@@ -561,29 +676,32 @@ static int handle_one(int fd){
             "Access-Control-Allow-Origin: *\r\n"
             "Transfer-Encoding: chunked\r\n"
             "Connection: close\r\n\r\n";
-        send_all(fd, SSE_HDR, (int)strlen(SSE_HDR));
+        if(send_all(fd, SSE_HDR, (int)strlen(SSE_HDR)) != 0){
+            mt_json_free(j); free(req); return 0;
+        }
     }
 
     char *out = (char*)calloc(1, 1 << 16);
     if(!out){ mt_json_free(j); free(req); return -1; }
     long t0 = now_ms();
-    int pn = 0, why = 0;
-    int gn = gen_from_prompt(j, is_chat, out, 1 << 16, req_max, &pn, &why, sfd);
+    int pn = 0, why = 0, gone = 0, trunc = 0;
+    g_busy = 1;
+    pthread_mutex_lock(&g_gen_lock);
+    int gn = gen_from_prompt(j, is_chat, out, 1 << 16, req_max, &pn, &why, sfd, &samp,
+                             stopv, nstop, &gone, &trunc);
+    pthread_mutex_unlock(&g_gen_lock);
+    g_busy = 0;
     long t1 = now_ms();
     mt_json_free(j);
-    if(gn == -2){
-        free(out); free(req);
-        send_error(fd, 413, "prompt too large");
-        return 0;
-    }
-    if(gn == -3){
-        free(out); free(req);
-        send_error(fd, 400, "empty prompt");
-        return 0;
-    }
     if(gn < 0){
+        const char *msg = gn == -2 ? "prompt too large" : gn == -3 ? "empty prompt" : "generation failed";
+        int code = gn == -2 ? 413 : gn == -3 ? 400 : 500;
+        if(sfd > 0){
+            if(!gone) send_sse_error(fd, msg);
+        } else {
+            send_error(fd, code, msg);
+        }
         free(out); free(req);
-        send_error(fd, 500, "generation failed");
         return 0;
     }
 
@@ -597,17 +715,19 @@ static int handle_one(int fd){
              "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
              "\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},"
              "\"finish_reason\":\"%s\"}],"
-             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
+             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}%s}",
              (long)time(NULL), esc, why ? "length" : "stop",
-             pn, gn > 0 ? gn : 0, pn + (gn > 0 ? gn : 0));
+             pn, gn > 0 ? gn : 0, pn + (gn > 0 ? gn : 0),
+             trunc ? ",\"mt_prompt_truncated\":true" : "");
     else
         snprintf(resp, 1 << 18,
              "{\"id\":\"cmpl-mt\",\"object\":\"text_completion\",\"created\":%ld,"
              "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"text\":\"%s\","
              "\"finish_reason\":\"%s\"}],"
-             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
+             "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}%s}",
              (long)time(NULL), esc, why ? "length" : "stop",
-             pn, gn > 0 ? gn : 0, pn + (gn > 0 ? gn : 0));
+             pn, gn > 0 ? gn : 0, pn + (gn > 0 ? gn : 0),
+             trunc ? ",\"mt_prompt_truncated\":true" : "");
     if(sfd > 0){
         send_all(fd, "0\r\n\r\n", 5);
     } else {
@@ -619,6 +739,20 @@ static int handle_one(int fd){
 }
 
 /* 这么近那么美周末到广东 */
+
+static pthread_mutex_t g_conn_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_conns = 0;
+
+static void *conn_main(void *p){
+    int fd = (int)(intptr_t)p;
+    handle_one(fd);
+    shutdown(fd, SHUT_RDWR);
+    close(fd);
+    pthread_mutex_lock(&g_conn_lock);
+    g_conns--;
+    pthread_mutex_unlock(&g_conn_lock);
+    return NULL;
+}
 
 int main(int argc, char **argv){
     const char *model = NULL;
@@ -664,6 +798,30 @@ int main(int argc, char **argv){
             }
             g_max_tokens = (int)v;
         }
+        else if(!strcmp(argv[i], "-temp") && i+1 < argc){
+            char *ep = NULL; errno = 0;
+            double v = strtod(argv[++i], &ep);
+            if(errno || ep == argv[i] || *ep || v < 0.0 || v > 2.0){
+                fprintf(stderr, "invalid -temp (0..2)\n"); return 2;
+            }
+            g_def_temp = (float)v;
+        }
+        else if(!strcmp(argv[i], "-topk") && i+1 < argc){
+            char *ep = NULL; errno = 0;
+            long v = strtol(argv[++i], &ep, 10);
+            if(errno || ep == argv[i] || *ep || v < 0 || v > 100000){
+                fprintf(stderr, "invalid -topk (0..100000)\n"); return 2;
+            }
+            g_def_topk = (int)v;
+        }
+        else if(!strcmp(argv[i], "-topp") && i+1 < argc){
+            char *ep = NULL; errno = 0;
+            double v = strtod(argv[++i], &ep);
+            if(errno || ep == argv[i] || *ep || v <= 0.0 || v > 1.0){
+                fprintf(stderr, "invalid -topp (0..1]\n"); return 2;
+            }
+            g_def_topp = (float)v;
+        }
         else if(!strcmp(argv[i], "-system") && i+1 < argc) g_sys = argv[++i];
         else if(!strcmp(argv[i], "-key") && i+1 < argc) g_api_key = argv[++i];
         else if(!strcmp(argv[i], "-kv") && i+1 < argc){
@@ -673,6 +831,7 @@ int main(int argc, char **argv){
             else if(!strcmp(v, "f16")) kv_type = MT_KV_F16;
             else { fprintf(stderr, "invalid -kv (f16|q8_0|f32)\n"); return 2; }
         }
+        else if(!strcmp(argv[i], "--version")){ printf("LLM-SMDX %s\n", "11.87"); return 0; }
         else if(!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")){
             printf("\n\033[1;36mllm-smdx-http\033[0m  \033[2m-\033[0m  OpenAI-compatible inference server\n"
                    "\n\033[1;35mUSAGE\033[0m\n"
@@ -685,6 +844,9 @@ int main(int argc, char **argv){
                    "  \033[1;33m-t\033[0m <N>          CPU threads                        \033[2m[default auto]\033[0m\n"
                    "  \033[1;33m-n\033[0m <N>          max new tokens per request         \033[2m[default 512; max 8192]\033[0m\n"
                    "  \033[1;33m-kv\033[0m <type>      KV cache: f16|q8_0|f32              \033[2m[default f16]\033[0m\n"
+                   "  \033[1;33m-temp\033[0m <x>       default temperature                  \033[2m[default 0.7]\033[0m\n"
+                   "  \033[1;33m-topk\033[0m <N>       default top-k                        \033[2m[default 40]\033[0m\n"
+                   "  \033[1;33m-topp\033[0m <x>       default top-p                        \033[2m[default 0.9]\033[0m\n"
                    "  \033[1;33m-key\033[0m <token>    require Bearer token or ?key=      \033[2m[default none]\033[0m\n"
                    "  \033[1;33m-system\033[0m <str>   custom system prompt\n"
                    "\n\033[1;35mENDPOINTS\033[0m\n"
@@ -703,7 +865,7 @@ int main(int argc, char **argv){
     }
     mt_forward_deq_cache_clear();
     g_f = mt_gguf_open(model, 1);
-    if(!g_f){ fprintf(stderr, "gguf open failed: %s\n", model); return 1; }
+    if(!g_f){ fprintf(stderr, "cannot load model: %s\n", mt_gguf_error()); return 1; }
 
     char why[512];
     if(mt_check_arch_supported(g_f, why, sizeof why) != 0){
@@ -740,9 +902,9 @@ int main(int argc, char **argv){
     if(!g_cache_ids){ fprintf(stderr, "cache alloc failed (ctx=%d)\n", g_ctx); return 1; }
 
     mt_sampler_init(&g_s);
-    g_s.temperature = 0.7f;
-    g_s.top_k = 40;
-    g_s.top_p = 0.9f;
+    g_s.temperature = g_def_temp;
+    g_s.top_k = g_def_topk;
+    g_s.top_p = g_def_topp;
     signal(SIGPIPE, SIG_IGN);
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -779,8 +941,33 @@ int main(int argc, char **argv){
     while(1){
         int fd = accept(srv, NULL, NULL);
         if(fd < 0){ if(errno == EINTR) continue; if(errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
-        handle_one(fd);
-        close(fd);
+
+        pthread_mutex_lock(&g_conn_lock);
+        int full = (g_conns >= 32);
+        if(!full) g_conns++;
+        pthread_mutex_unlock(&g_conn_lock);
+        if(full){
+            char body[128], hdr[256];
+            snprintf(body, sizeof body, "{\"error\":{\"message\":\"server busy\"}}");
+            snprintf(hdr, sizeof hdr,
+                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n", strlen(body));
+            send_all(fd, hdr, (int)strlen(hdr));
+            send_all(fd, body, (int)strlen(body));
+            close(fd);
+            continue;
+        }
+
+        pthread_t th;
+        if(pthread_create(&th, NULL, conn_main, (void*)(intptr_t)fd) == 0){
+            pthread_detach(th);
+        } else {
+            handle_one(fd);
+            close(fd);
+            pthread_mutex_lock(&g_conn_lock);
+            g_conns--;
+            pthread_mutex_unlock(&g_conn_lock);
+        }
     }
     close(srv);
     return 0;

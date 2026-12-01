@@ -29,6 +29,8 @@ extern int    g_mm_prof;
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <limits.h>
 
 void mt_forward_set_ngl(int);
 void mt_forward_set_force_f32(int);
@@ -272,6 +274,7 @@ int main(int argc, char **argv){
     mt_cli_args a;
     if(mt_args_parse(argc, argv, &a)!=0){ mt_args_help(); return 1; }
     if(a.help){ mt_args_help(); return 0; }
+    if(a.version){ printf("LLM-SMDX %s\n", MT_VERSION); return 0; }
     extern int g_mt_verbose;
     extern int g_mt_dev;
     g_mt_verbose = a.verbose;
@@ -301,7 +304,7 @@ int main(int argc, char **argv){
             return 1;
         }
     }
-    if(!f){ g_load_done = 1; pthread_join(ltid, NULL); MT_ERR("cannot open model file (check the -m path)\n"); return 1; }
+    if(!f){ g_load_done = 1; pthread_join(ltid, NULL); MT_ERR("cannot load model: %s\n", mt_gguf_error()); return 1; }
     g_load_phase = 1;
     if(!a.no_mmap) mt_gguf_preload(f);
 
@@ -490,7 +493,7 @@ int main(int argc, char **argv){
 
     int pos = 0;
     float *logits = NULL;
-    int _pb = a.prefill_batch > 0 ? a.prefill_batch : 8;
+    int _pb = a.prefill_batch > 0 ? a.prefill_batch : 32;
 
      
     logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
@@ -582,8 +585,9 @@ int main(int argc, char **argv){
             pthread_mutex_lock(&g_http_gen.lock);
             kv->n_used = pos;
             if(mt_kv_save(kv, path) == 0){
-                printf("[save] %s (pos=%d, %.1f MB)\n", path, pos,
-                       (double)cfg.n_layers * a.ctx * cfg.kv_dim * 8 / 1048576.0);
+                struct stat st;
+                double mb = (stat(path, &st) == 0) ? (double)st.st_size / 1048576.0 : 0.0;
+                printf("[save] %s (pos=%d, %.1f MB)\n", path, pos, mb);
             } else {
                 printf("[save] failed: %s\n", path);
             }
@@ -594,11 +598,18 @@ int main(int argc, char **argv){
         if(!strncmp(line, "/load ", 6)){
             const char *path = line + 6;
             pthread_mutex_lock(&g_http_gen.lock);
-            if(mt_kv_load(kv, path) == 0){
+            int lr = mt_kv_load(kv, path);
+            if(lr == 0){
                 pos = kv->n_used;
                 printf("[load] %s (pos=%d)\n", path, pos);
+            } else if(lr == -2){
+                printf("[load] failed: layout mismatch (layers/ctx/kv_dim/type differ): %s\n", path);
+            } else if(lr == -3){
+                printf("[load] failed: file is truncated or the checksum does not match: %s\n", path);
+            } else if(lr == -4){
+                printf("[load] failed: not a KV snapshot (bad magic): %s\n", path);
             } else {
-                printf("[load] failed (magic/dim mismatch): %s\n", path);
+                printf("[load] failed: cannot read %s\n", path);
             }
             pthread_mutex_unlock(&g_http_gen.lock);
             mt_shell_prompt();
@@ -616,11 +627,18 @@ int main(int argc, char **argv){
         }
 
          
-        int u_ids[4096];
+        /* Encode without clipping first (one token per byte at worst), then
+           truncate to the context window + warn - never drop input silently. */
+        size_t enc_sz = strlen(line) + 32;
+        if(enc_sz > (size_t)INT_MAX) enc_sz = (size_t)INT_MAX;
+        int cap_ids = (int)enc_sz;
+        if(cap_ids < (a.ctx > 16 ? a.ctx : 16)) cap_ids = (a.ctx > 16 ? a.ctx : 16);
+        int *u_ids = (int*)malloc((size_t)cap_ids * sizeof(int));
+        if(!u_ids){ fprintf(stderr, "error: out of memory\n"); break; }
         int n_u = 0;
         if(use_chatml){
-#define U_PUSH(v) do{ if(n_u < 4095) u_ids[n_u++] = (v); }while(0)
-#define U_ENC(s)  do{ if(n_u < 4095) n_u += mt_bpe_encode(bpe, (s), u_ids + n_u, 4095 - n_u); }while(0)
+#define U_PUSH(v) do{ if(n_u < cap_ids) u_ids[n_u++] = (v); }while(0)
+#define U_ENC(s)  do{ if(n_u < cap_ids) n_u += mt_bpe_encode(bpe, (s), u_ids + n_u, cap_ids - n_u); }while(0)
             U_PUSH(cfg.tok_im_start);
             U_ENC("user\n");
             U_ENC(line);
@@ -631,11 +649,32 @@ int main(int argc, char **argv){
 #undef U_PUSH
 #undef U_ENC
         } else {
-            char ub[4096];
-            snprintf(ub, sizeof(ub), "User: %s\nAssistant:", line);
-            n_u = mt_bpe_encode(bpe, ub, u_ids, 4096);
+            size_t bl = strlen(line) + 32;
+            char *ub = (char*)malloc(bl);
+            if(!ub){ free(u_ids); fprintf(stderr, "error: out of memory\n"); break; }
+            snprintf(ub, bl, "User: %s\nAssistant:", line);
+            n_u = mt_bpe_encode(bpe, ub, u_ids, cap_ids);
+            free(ub);
         }
-        if(n_u <= 0){ fprintf(stderr,"encode failed\n"); mt_shell_prompt(); continue; }
+        if(n_u <= 0){ free(u_ids); fprintf(stderr,"encode failed\n"); mt_shell_prompt(); continue; }
+
+        /* same policy as the HTTP server: keep head 64 + tail, drop the middle */
+        {
+            int keep = a.ctx - 4;
+            if(keep < 8) keep = 8;
+            if(n_u > keep){
+                int head = 64;
+                if(head > keep / 2) head = keep / 2;
+                int tail = keep - head;
+                if(tail < 1){ head = 0; tail = keep; }
+                int dropped = n_u - keep;
+                memmove(u_ids + head, u_ids + n_u - tail, (size_t)tail * sizeof(int));
+                n_u = head + tail;
+                fprintf(stderr, MTC_WARN "[ctx]" MTC_RST
+                        " prompt truncated: kept head=%d tail=%d, dropped=%d tokens (ctx=%d)\n",
+                        head, tail, dropped, a.ctx);
+            }
+        }
 
          
         pthread_mutex_lock(&g_http_gen.lock);
@@ -683,6 +722,7 @@ int main(int argc, char **argv){
             }
             if(!logits){ gen_ok=0; }
         }
+        free(u_ids); u_ids = NULL;
 
         int n_out = 0;
         int *out_ids = NULL;
@@ -821,6 +861,7 @@ int main(int argc, char **argv){
         mt_shell_prompt();
     }
 
+    free(line);
     if(logits) free(logits);
     mt_gpu_stats();
     mt_kv_free(kv);

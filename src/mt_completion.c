@@ -435,10 +435,20 @@ int main(int argc, char **argv){
         return 1;
     }
     if(n_ids >= ctx - 1){
-        int drop = n_ids - (ctx - 2);
-        memmove(ids, ids + drop, (size_t)(n_ids - drop) * sizeof(int));
-        n_ids -= drop;
-        fprintf(stderr, MTC_WARN "warn: " MTC_RST "prompt truncated to %d tokens (ctx=%d)\n", n_ids, ctx);
+        /* Same policy as the CLI and the HTTP server: keep a 64-token head plus
+           the tail, drop the middle, and say exactly how much was dropped. */
+        int keep = ctx - 4;
+        if(keep < 8) keep = 8;
+        int head = 64;
+        if(head > keep / 2) head = keep / 2;
+        int tail = keep - head;
+        if(tail < 1){ head = 0; tail = keep; }
+        int dropped = n_ids - keep;
+        memmove(ids + head, ids + n_ids - tail, (size_t)tail * sizeof(int));
+        n_ids = head + tail;
+        fprintf(stderr, MTC_WARN "warn: " MTC_RST
+                "prompt truncated: kept head=%d tail=%d, dropped=%d tokens (ctx=%d)\n",
+                head, tail, dropped, ctx);
     }
 
     if(!c.no_echo && c.n_predict > 0){

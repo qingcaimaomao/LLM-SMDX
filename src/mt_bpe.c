@@ -349,6 +349,52 @@ static int find_merged_id(mt_bpe *b, int lid, int rid){
     return ht_find(b, whole, ln + rn);
 }
 
+/* ---- merge heap: (rank, position) ordered, O(n log n) BPE ---- */
+
+typedef struct { int rank; int pos; int lid, rid; } bpe_he;
+
+static int he_better(const bpe_he *a, const bpe_he *b){
+    if(a->rank != b->rank) return a->rank < b->rank;
+    return a->pos < b->pos;          /* leftmost wins on equal rank */
+}
+
+typedef struct { bpe_he *v; int n, cap; } bpe_heap;
+
+static int heap_push(bpe_heap *h, bpe_he e){
+    if(h->n >= h->cap){
+        int nc = h->cap ? h->cap * 2 : 256;
+        bpe_he *nv = realloc(h->v, (size_t)nc * sizeof(bpe_he));
+        if(!nv) return -1;
+        h->v = nv; h->cap = nc;
+    }
+    int i = h->n++;
+    while(i > 0){
+        int p = (i - 1) / 2;
+        if(!he_better(&e, &h->v[p])) break;
+        h->v[i] = h->v[p]; i = p;
+    }
+    h->v[i] = e;
+    return 0;
+}
+
+static int heap_pop(bpe_heap *h, bpe_he *out){
+    if(h->n <= 0) return 0;
+    *out = h->v[0];
+    h->n--;
+    if(h->n == 0) return 1;
+    h->v[0] = h->v[h->n];
+    int i = 0;
+    while(1){
+        int l = i * 2 + 1, r = l + 1, s = i;
+        if(l < h->n && he_better(&h->v[l], &h->v[s])) s = l;
+        if(r < h->n && he_better(&h->v[r], &h->v[s])) s = r;
+        if(s == i) break;
+        bpe_he t = h->v[i]; h->v[i] = h->v[s]; h->v[s] = t;
+        i = s;
+    }
+    return 1;
+}
+
 /* 青菜青菜青菜 */
 
 int mt_bpe_encode(mt_bpe *b, const char *text, int *out, int cap){
@@ -367,26 +413,55 @@ int mt_bpe_encode(mt_bpe *b, const char *text, int *out, int cap){
         if(id >= 0) ids[n++] = id;
     }
     if(b->n_merges > 0 && n > 1){
-        int changed = 1;
-        while(changed){
-            changed = 0;
-            int best_rank = -1, best_pos = -1;
-            for(int i = 0; i + 1 < n; i++){
+        int *prv = malloc((size_t)n * sizeof(int));
+        int *nxt = malloc((size_t)n * sizeof(int));
+        unsigned char *alive = malloc((size_t)n);
+        bpe_heap h = {NULL, 0, 0};
+        if(!prv || !nxt || !alive || heap_push(&h, (bpe_he){0}) < 0){
+            free(prv); free(nxt); free(alive); free(h.v);
+        } else {
+            h.n = 0;   /* the push above only served as an allocation probe */
+            for(int i = 0; i < n; i++){ prv[i] = i - 1; nxt[i] = (i + 1 < n) ? i + 1 : -1; alive[i] = 1; }
+            int oom = 0;
+            for(int i = 0; i + 1 < n && !oom; i++){
                 int rk = find_merge_rank(b, ids[i], ids[i+1]);
-                if(rk >= 0 && (best_rank < 0 || rk < best_rank)){
-                    best_rank = rk; best_pos = i;
-                }
+                if(rk >= 0 && heap_push(&h, (bpe_he){rk, i, ids[i], ids[i+1]}) < 0) oom = 1;
             }
-            if(best_pos >= 0){
-                int merged = find_merged_id(b, ids[best_pos], ids[best_pos+1]);
-                if(merged >= 0){
-                    ids[best_pos] = merged;
-                    memmove(&ids[best_pos+1], &ids[best_pos+2],
-                            (size_t)(n - best_pos - 2) * sizeof(int));
-                    n--;
-                    changed = 1;
+            bpe_he e;
+            while(!oom && heap_pop(&h, &e)){
+                int l = e.pos;
+                if(l < 0 || l >= n || !alive[l]) continue;
+                int r = nxt[l];
+                if(r < 0 || !alive[r]) continue;
+                if(ids[l] != e.lid || ids[r] != e.rid) continue;
+                int rk = find_merge_rank(b, ids[l], ids[r]);
+                if(rk != e.rank) continue;             /* stale heap entry */
+
+                int merged = find_merged_id(b, ids[l], ids[r]);
+                if(merged < 0) break;                  /* same stop rule as before */
+                ids[l] = merged;
+                alive[r] = 0;
+                nxt[l] = nxt[r];
+                if(nxt[r] >= 0) prv[nxt[r]] = l;
+
+                int pl = prv[l];
+                if(pl >= 0){
+                    int rk2 = find_merge_rank(b, ids[pl], ids[l]);
+                    if(rk2 >= 0 && heap_push(&h, (bpe_he){rk2, pl, ids[pl], ids[l]}) < 0) oom = 1;
                 }
+                int nr = nxt[l];
+                if(!oom && nr >= 0){
+                    int rk3 = find_merge_rank(b, ids[l], ids[nr]);
+                    if(rk3 >= 0 && heap_push(&h, (bpe_he){rk3, l, ids[l], ids[nr]}) < 0) oom = 1;
+                }
+                if(oom) break;
             }
+            if(!oom){
+                int w = 0;
+                for(int i = 0; i < n; i++) if(alive[i]) ids[w++] = ids[i];
+                n = w;
+            }
+            free(prv); free(nxt); free(alive); free(h.v);
         }
     }
     for(int i = 0; i < n && nout < cap; i++) out[nout++] = ids[i];
