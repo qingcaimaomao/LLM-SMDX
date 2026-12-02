@@ -189,13 +189,20 @@ static mt_json_value *parse_array(jparser *ps){
     ps->p++; /* [ */
     skip_ws(ps);
     if(ps->p < ps->end && *ps->p == ']'){ ps->p++; ps->depth--; return v; }
+    size_t cap = 0;                       /* 分配容量只在本函数内有效；items 多分配不影响 n 与释放 */
     while(ps->p < ps->end){
         mt_json_value *item = parse_value(ps);
         if(!item) goto fail;
-        if(v->u.arr.n == SIZE_MAX / sizeof(v->u.arr.items[0])){ free_value(item); jerr(ps, "array too large"); goto fail; }
-        mt_json_value **p = (mt_json_value**)realloc(v->u.arr.items, (v->u.arr.n + 1) * sizeof(*p));
-        if(!p){ free_value(item); jerr(ps, "out of memory"); goto fail; }
-        v->u.arr.items = p;
+        if(v->u.arr.n == cap){
+            size_t ncap = cap ? cap * 2 : 8;
+            if(ncap < cap || ncap > SIZE_MAX / sizeof(v->u.arr.items[0])){
+                free_value(item); jerr(ps, "array too large"); goto fail;
+            }
+            mt_json_value **p = (mt_json_value**)realloc(v->u.arr.items, ncap * sizeof(*p));
+            if(!p){ free_value(item); jerr(ps, "out of memory"); goto fail; }
+            v->u.arr.items = p;
+            cap = ncap;
+        }
         v->u.arr.items[v->u.arr.n++] = item;
         skip_ws(ps);
         if(ps->p >= ps->end) goto fail;

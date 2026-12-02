@@ -151,6 +151,7 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
                 close(fd); return NULL;
             }
             base=m;mmap_ok=1;
+            madvise(m,file_size,MADV_SEQUENTIAL);
         }else{
              
 

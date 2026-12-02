@@ -42,6 +42,15 @@ mt_kv_cache *mt_kv_create_typed_map(int n_layers, int max_ctx, int kv_dim, int k
                                     const int *is_gdn);
  
 
+/* mt_kv_load / mt_kv_save 返回码（数值保持不变，仅命名） */
+enum {
+    MT_KV_OK          =  0,
+    MT_KV_ERR_IO      = -1,   /* 打不开、读失败、内存不足 */
+    MT_KV_ERR_LAYOUT  = -2,   /* 层数/ctx/kv_dim/kv_type/槽位 与当前缓存不匹配 */
+    MT_KV_ERR_CORRUPT = -3,   /* 文件截断、CRC 不符 */
+    MT_KV_ERR_MAGIC   = -4    /* 不是 KV 快照 */
+};
+
 double mt_kv_plan_bytes(int n_layers, int max_ctx, int kv_dim, int kv_type,
                         const int *is_gdn, int *out_kv_layers, double *out_per_ctx);
 void         mt_kv_free(mt_kv_cache *c);
@@ -53,7 +62,8 @@ float *mt_kv_conv_slot(mt_kv_cache *c, int layer);
 float *mt_kv_ssm_slot(mt_kv_cache *c, int layer);
 
  
-void mt_kv_store(mt_kv_cache *c, int layer, int pos, const float *k, const float *v);
+/* 0 = 写入成功；-1 = 参数/范围非法；-2 = 缓存未分配（写入被跳过） */
+int  mt_kv_store(mt_kv_cache *c, int layer, int pos, const float *k, const float *v);
 
  
 

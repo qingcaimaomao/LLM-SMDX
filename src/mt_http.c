@@ -73,9 +73,50 @@ static void json_escape(const char *s, char *out, int cap){
 static pthread_mutex_t g_gen_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int    g_busy = 0;
 
+
 static int  utf8_cut(const char *b, int n);
 static int  send_chunk(int fd, const char *data, int len);
 static int  send_all(int fd, const char *buf, int len);
+
+/* 等生成锁。返回 0 取得锁；-1 超时（MT_HTTP_QUEUE_TIMEOUT 毫秒，0/未设 = 无限等，保持旧行为） */
+static int gen_lock_acquire(void){
+    static int tmo = -1;
+    int t = __atomic_load_n(&tmo, __ATOMIC_RELAXED);
+    if(t < 0){
+        const char *e = getenv("MT_HTTP_QUEUE_TIMEOUT");
+        t = e ? atoi(e) : 0;
+        if(t < 0) t = 0;
+        __atomic_store_n(&tmo, t, __ATOMIC_RELAXED);
+    }
+    if(t == 0){ pthread_mutex_lock(&g_gen_lock); return 0; }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec  += t / 1000;
+    ts.tv_nsec += (long)(t % 1000) * 1000000L;
+    if(ts.tv_nsec >= 1000000000L){ ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    return pthread_mutex_timedlock(&g_gen_lock, &ts) == 0 ? 0 : -1;
+}
+
+static void send_busy(int fd, int stream_started){
+    if(stream_started){
+        /* SSE 头已经发出去了，改不了状态码，补一个 error 事件再关流 */
+        static const char ev[] = "event: error\ndata: {\"error\":\"server busy: queue wait timed out\"}\n\n";
+        send_all(fd, ev, (int)(sizeof ev - 1));
+        return;
+    }
+    const char *body = "{\"error\":{\"message\":\"server busy: queue wait timed out\"}}";
+    char hdr[256];
+    int n = snprintf(hdr, sizeof hdr,
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %d\r\n"
+        "Retry-After: 1\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n", (int)strlen(body));
+    send_all(fd, hdr, n);
+    send_all(fd, body, (int)strlen(body));
+}
+
 
 /* ---- prompt building (token level, keeps special tokens exact) ---- */
 
@@ -495,21 +536,30 @@ static int http_header(const char *req, int hdr_end, const char *name, char *out
     return 0;
 }
 
+/* 常量时间比较：不因首个不同字节提前返回，避免按响应时间逐字节猜 key */
+static int ct_equal(const char *a, size_t la, const char *b, size_t lb){
+    if(la != lb) return 0;
+    unsigned char d = 0;
+    for(size_t i = 0; i < la; i++) d |= (unsigned char)a[i] ^ (unsigned char)b[i];
+    return d == 0;
+}
+
 static int http_authorized(const char *req, int hdr_end, const char *query){
     if(!g_api_key || !g_api_key[0]) return 1;
+    size_t klen = strlen(g_api_key);
     char auth[512];
     int hr = http_header(req, hdr_end, "Authorization", auth, sizeof auth);
     if(hr > 0){
         const char *p = auth;
         if(strncasecmp(p, "Bearer ", 7) == 0) p += 7;
-        if(strlen(p) == strlen(g_api_key) && memcmp(p, g_api_key, strlen(p)) == 0) return 1;
+        if(ct_equal(p, strlen(p), g_api_key, klen)) return 1;
     }
     const char *q = query ? strstr(query, "key=") : NULL;
     if(q){
         q += 4;
         const char *e = q;
         while(*e && *e != '&' && *e != ' ') e++;
-        if((size_t)(e - q) == strlen(g_api_key) && memcmp(q, g_api_key, (size_t)(e - q)) == 0) return 1;
+        if(ct_equal(q, (size_t)(e - q), g_api_key, klen)) return 1;
     }
     return 0;
 }
@@ -522,21 +572,35 @@ static int send_error(int fd, int code, const char *msg){
 }
 
 static int handle_one(int fd){
-    enum { MAX_REQ = 1 << 20, MAX_HEADER = 64 << 10 };
-    char *req = (char*)calloc(1, (size_t)MAX_REQ + 1);
+    enum { MAX_REQ = 1 << 20, MAX_HEADER = 64 << 10, INIT_CAP = 8 << 10 };
+    /* 缓冲区从 8KB 起按需翻倍，不再每连接固定占 1MB */
+    size_t cap = INIT_CAP;
+    char *req = (char*)malloc(cap + 1);
     if(!req) return -1;
+    req[0] = 0;
     int total = 0, hdr_end = -1;
     long long cl = -1;
     int read_error = 0;
-    /* bilibili上的视频真好看！ */
+    size_t scanned = 0;                 /* 头部已扫描到的位置，避免每轮重扫全文 */
 
     while(total < MAX_REQ){
-        ssize_t r = recv(fd, req + total, (size_t)(MAX_REQ - total), 0);
+        if((size_t)total + 1 >= cap){
+            size_t ncap = cap * 2;
+            if(ncap > (size_t)MAX_REQ) ncap = (size_t)MAX_REQ;
+            if(ncap <= cap) break;      /* 已到上限 */
+            char *np = (char*)realloc(req, ncap + 1);
+            if(!np){ free(req); return -1; }
+            req = np; cap = ncap;
+        }
+        ssize_t r = recv(fd, req + total, cap - (size_t)total, 0);
         if(r < 0 && errno == EINTR) continue;
         if(r <= 0) break;
         total += (int)r;
         if(hdr_end < 0){
-            char *p = strstr(req, "\r\n\r\n");
+            req[total] = 0;
+            size_t from = scanned > 3 ? scanned - 3 : 0;   /* 回退 3 字节处理跨块边界 */
+            char *p = (from < (size_t)total) ? strstr(req + from, "\r\n\r\n") : NULL;
+            scanned = (size_t)total;
             if(p){
                 hdr_end = (int)(p - req) + 4;
                 if(hdr_end > MAX_HEADER){ read_error = 431; break; }
@@ -686,7 +750,14 @@ static int handle_one(int fd){
     long t0 = now_ms();
     int pn = 0, why = 0, gone = 0, trunc = 0;
     g_busy = 1;
-    pthread_mutex_lock(&g_gen_lock);
+    if(gen_lock_acquire() != 0){
+        g_busy = 0;
+        send_busy(fd, sfd > 0);
+        mt_json_free(j);
+        free(req);
+        free(out);
+        return 0;
+    }
     int gn = gen_from_prompt(j, is_chat, out, 1 << 16, req_max, &pn, &why, sfd, &samp,
                              stopv, nstop, &gone, &trunc);
     pthread_mutex_unlock(&g_gen_lock);

@@ -673,8 +673,6 @@ void mt_ref_set_threads(int n){
 }
 int mt_ref_get_threads(void){ return g_want_threads; }
 
-extern int g_force_f32;
-void mt_ref_set_force_f32(int v){ g_force_f32 = v; MT_LOG("[ref] set_force_f32(%d) -> g_force_f32=%d\n", v, g_force_f32); }
 
 static __attribute__((unused)) int mt_matvec_par_quant(const void *W, unsigned type,
                                const float *x, float *y, int rows, int cols){
@@ -1001,7 +999,14 @@ int mt_ref_attention(const float *Q, const float *K, const float *V, float *out,
      
 
      
-    if(group > 1 && n_kv >= 128 && getenv("MT_GQA") &&
+    /* 环境开关只在首次读取，避免每层每 token 进 getenv（内部带锁并线性扫 environ） */
+    static int gqa_on = -1;
+    int _g = __atomic_load_n(&gqa_on, __ATOMIC_RELAXED);
+    if(_g < 0){
+        _g = getenv("MT_GQA") ? 1 : 0;
+        __atomic_store_n(&gqa_on, _g, __ATOMIC_RELAXED);
+    }
+    if(group > 1 && n_kv >= 128 && _g &&
        mt_attn_gq_run(Q, K, V, out, n_heads, n_kv_heads, head_dim, n_kv, 0) == 0){
         g_t_at += _ms_now() - _t0;
         return 0;
@@ -1015,59 +1020,6 @@ int mt_ref_attention(const float *Q, const float *K, const float *V, float *out,
     return err ? -1 : 0;
 }
 
-#if 0    
-int mt_ref_attention_serial(const float *Q, const float *K, const float *V, float *out,
-                     int n_heads, int n_kv_heads, int head_dim, int n_kv){
-    int group = n_heads / n_kv_heads;
-    float scale = 1.0f / sqrtf((float)head_dim);
-    float *scores = malloc((size_t)n_kv*sizeof(float));
-    for(int h=0;h<n_heads;h++){
-        int kvh = h / group;
-        const float *q = Q + (size_t)h*head_dim;
-         
-
-        for(int i=0;i<n_kv;i++){
-            const float *kk = K + ((size_t)i*n_kv_heads + kvh)*head_dim;
-            float s0=0,s1=0,s2=0,s3=0;
-            int d=0;
-            for(; d+3<head_dim; d+=4){
-                s0 += q[d]*kk[d];
-                s1 += q[d+1]*kk[d+1];
-                s2 += q[d+2]*kk[d+2];
-                s3 += q[d+3]*kk[d+3];
-            }
-            float s = (s0+s1)+(s2+s3);
-            for(; d<head_dim; d++) s += q[d]*kk[d];
-            scores[i] = s * scale;
-        }
-        mt_ref_softmax(scores, n_kv);
-        if(h == 0){
-            int _best_i = 0;
-            for(int _i=1;_i<n_kv;_i++) if(scores[_i] > scores[_best_i]) _best_i = _i;
-            MT_LOG("[attn] h=0 n_kv=%d top1=%d score=%.4f\n",
-                   n_kv, _best_i, scores[_best_i]);
-        }
-        float *o = out + (size_t)h*head_dim;
-        for(int d=0;d<head_dim;d++) o[d] = 0;
-         
-        for(int i=0;i<n_kv;i++){
-            const float *vv = V + ((size_t)i*n_kv_heads + kvh)*head_dim;
-            const float a = scores[i];
-            int d=0;
-            for(; d+3<head_dim; d+=4){
-                o[d]   += a*vv[d];
-                o[d+1] += a*vv[d+1];
-                o[d+2] += a*vv[d+2];
-                o[d+3] += a*vv[d+3];
-            }
-            for(; d<head_dim; d++) o[d] += a*vv[d];
-        }
-    }
-    free(scores);
-    g_t_at += _ms_now() - _t0;
-    return 0;
-}
-#endif
 
  
 float vec_dot_dispatch(const uint8_t *row, unsigned type,

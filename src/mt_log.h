@@ -15,6 +15,8 @@ extern int g_mt_verbose;
 extern int g_mt_dev;       
 
 #define MT_LOG(...) do{ if(g_mt_verbose) fprintf(stderr, __VA_ARGS__); }while(0)
+/* 失败路径专用：不受 -v 门控。诊断信息在退出前丢失过一次，用户只能看到"没有输出" */
+#define MT_DIAG(...) do{ fprintf(stderr, __VA_ARGS__); }while(0)
 
  
 

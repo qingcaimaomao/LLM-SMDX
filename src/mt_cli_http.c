@@ -123,20 +123,35 @@ static int hdr_value(const char *req, int hdr_end, const char *name, char *out, 
 }
 
 static void handle_conn(int fd){
-    enum { MAX_REQ = 1 << 20, MAX_HEADER = 64 << 10 };
-    char *req = (char*)calloc(1, (size_t)MAX_REQ + 1);
+    enum { MAX_REQ = 1 << 20, MAX_HEADER = 64 << 10, INIT_CAP = 8 << 10 };
+    /* 从 8KB 起按需翻倍，不再每连接固定占 1MB */
+    size_t cap = INIT_CAP;
+    char *req = (char*)malloc(cap + 1);
     if(!req){ close(fd); return; }
+    req[0] = 0;
     int total = 0, hdr_end = -1;
     long long cl = -1;
     int read_error = 0;
+    size_t scanned = 0;
 
     while(total < MAX_REQ){
-        ssize_t r = recv(fd, req + total, (size_t)(MAX_REQ - total), 0);
+        if((size_t)total + 1 >= cap){
+            size_t ncap = cap * 2;
+            if(ncap > (size_t)MAX_REQ) ncap = (size_t)MAX_REQ;
+            if(ncap <= cap) break;
+            char *np = (char*)realloc(req, ncap + 1);
+            if(!np){ free(req); close(fd); return; }
+            req = np; cap = ncap;
+        }
+        ssize_t r = recv(fd, req + total, cap - (size_t)total, 0);
         if(r < 0 && errno == EINTR) continue;
         if(r <= 0) break;
         total += (int)r;
         if(hdr_end < 0){
-            char *p = strstr(req, "\r\n\r\n");
+            req[total] = 0;
+            size_t from = scanned > 3 ? scanned - 3 : 0;
+            char *p = (from < (size_t)total) ? strstr(req + from, "\r\n\r\n") : NULL;
+            scanned = (size_t)total;
             if(p){
                 hdr_end = (int)(p - req) + 4;
                 if(hdr_end > MAX_HEADER){ read_error = 431; break; }
@@ -300,6 +315,19 @@ static void handle_conn(int fd){
         if(!out){ send_json(fd, 500, "{\"error\":{\"message\":\"oom\"}}"); free(req); close(fd); return; }
         int ntok = 0;
         if(g_fn) ntok = g_fn(g_ud, prompt, max_new, out, 1 << 16);
+        if(ntok == MT_CLI_HTTP_BUSY){
+            /* 队列等待超时：503 + Retry-After，让客户端退避而不是无限挂着 */
+            const char *b = "{\"error\":{\"message\":\"server busy: queue wait timed out\"}}";
+            char hd[256];
+            int hn = snprintf(hd, sizeof hd,
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: %d\r\n"
+                "Retry-After: 1\r\n"
+                "Connection: close\r\n\r\n", (int)strlen(b));
+            send_all(fd, hd, hn); send_all(fd, b, (int)strlen(b));
+            free(out); free(req); close(fd); return;
+        }
         if(ntok < 0){
             send_json(fd, 500, "{\"error\":{\"message\":\"generation failed (context full?)\"}}");
             free(out); free(req); close(fd); return;
@@ -338,6 +366,11 @@ static void handle_conn(int fd){
     close(fd);
 }
 
+static void *conn_thread(void *p){
+    handle_conn((int)(intptr_t)p);
+    return NULL;
+}
+
 static void *srv_thread(void *arg){
     int port = (int)(intptr_t)arg;
     signal(SIGPIPE, SIG_IGN);    
@@ -366,7 +399,10 @@ static void *srv_thread(void *arg){
     while(1){
         int fd = accept(srv, NULL, NULL);
         if(fd < 0) continue;
-        handle_conn(fd);        
+        /* 每连接一线程：慢请求不再堵住 accept，并发进来的请求在生成锁上排队 */
+        pthread_t th;
+        if(pthread_create(&th, NULL, conn_thread, (void*)(intptr_t)fd) == 0) pthread_detach(th);
+        else handle_conn(fd);
     }
     return NULL;
 }

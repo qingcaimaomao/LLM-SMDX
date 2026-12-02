@@ -170,6 +170,25 @@ static cli_http_gen_ctx g_http_gen;
 
 /* 我想要说的AI们都说过了---草东街派对 */
 
+/* 等生成锁；MT_HTTP_QUEUE_TIMEOUT 毫秒，0/未设 = 无限等（旧行为） */
+static int cli_gen_lock(pthread_mutex_t *m){
+    static int tmo = -1;
+    int t = __atomic_load_n(&tmo, __ATOMIC_RELAXED);
+    if(t < 0){
+        const char *e = getenv("MT_HTTP_QUEUE_TIMEOUT");
+        t = e ? atoi(e) : 0;
+        if(t < 0) t = 0;
+        __atomic_store_n(&tmo, t, __ATOMIC_RELAXED);
+    }
+    if(t == 0){ pthread_mutex_lock(m); return 0; }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec  += t / 1000;
+    ts.tv_nsec += (long)(t % 1000) * 1000000L;
+    if(ts.tv_nsec >= 1000000000L){ ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    return pthread_mutex_timedlock(m, &ts) == 0 ? 0 : -1;
+}
+
 static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int cap){
     cli_http_gen_ctx *g = (cli_http_gen_ctx*)ud;
     if(!g || !text || max_new <= 0 || cap <= 0) return -1;
@@ -199,7 +218,7 @@ static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int 
     #undef MT_UID_ENC
     if(n_u <= 0){ free(u_ids); return -1; }
 
-    pthread_mutex_lock(&g->lock);
+    if(cli_gen_lock(&g->lock) != 0){ free(u_ids); return MT_CLI_HTTP_BUSY; }
 
      
     int room = g->ctx - 2 - *(g->pos) - n_u;
@@ -357,7 +376,6 @@ int main(int argc, char **argv){
 
     mt_npu_init(a.npu_layers);
     mt_forward_set_force_f32(a.force_f32);
-    mt_ref_set_force_f32(a.force_f32);
 
      
 
@@ -602,11 +620,11 @@ int main(int argc, char **argv){
             if(lr == 0){
                 pos = kv->n_used;
                 printf("[load] %s (pos=%d)\n", path, pos);
-            } else if(lr == -2){
+            } else if(lr == MT_KV_ERR_LAYOUT){
                 printf("[load] failed: layout mismatch (layers/ctx/kv_dim/type differ): %s\n", path);
-            } else if(lr == -3){
+            } else if(lr == MT_KV_ERR_CORRUPT){
                 printf("[load] failed: file is truncated or the checksum does not match: %s\n", path);
-            } else if(lr == -4){
+            } else if(lr == MT_KV_ERR_MAGIC){
                 printf("[load] failed: not a KV snapshot (bad magic): %s\n", path);
             } else {
                 printf("[load] failed: cannot read %s\n", path);

@@ -207,10 +207,11 @@ static void quantize_row_q5_1(const float *x, block_q5_1 *y, int k){
     }
 }
 
-void mt_kv_store(mt_kv_cache *c, int layer, int pos, const float *k, const float *v){
-    if(!c||!k||!v||layer<0||layer>=c->n_layers||pos<0||pos>=c->max_ctx) return;
+int mt_kv_store(mt_kv_cache *c, int layer, int pos, const float *k, const float *v){
+    if(!c||!k||!v||layer<0||layer>=c->n_layers||pos<0||pos>=c->max_ctx) return -1;
     int slot = c->layer_slot ? c->layer_slot[layer] : layer;
-    if(slot < 0 || !c->k) return;       
+    if(slot < 0) return -1;                 /* 该层无 KV 槽（如 GDN 层） */
+    if(!c->k || !c->v) return -2;           /* 缓存未分配，写入被跳过 */
     size_t rb = row_bytes(c);
     uint8_t *pk = (uint8_t*)c->k + ((size_t)slot*c->max_ctx + pos)*rb;
     uint8_t *pv = (uint8_t*)c->v + ((size_t)slot*c->max_ctx + pos)*rb;
@@ -245,6 +246,7 @@ void mt_kv_store(mt_kv_cache *c, int layer, int pos, const float *k, const float
      
 
     if(pos + 1 > c->n_used) c->n_used = pos + 1;
+    return 0;
 }
 
  
@@ -311,11 +313,6 @@ static uint32_t get_le32(const uint8_t *p){
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-typedef struct {
-    char magic[8];
-    int  n_layers, max_ctx, kv_dim, n_used, n_slots, kv_type;
-} mt_kv_hdr;
-
 int mt_kv_save(mt_kv_cache *c, const char *path){
     if(!c || !path || !c->k || !c->v) return -1;
     int nused = c->n_used;
@@ -367,20 +364,46 @@ int mt_kv_save(mt_kv_cache *c, const char *path){
 }
 
 static int kv_load_v2(mt_kv_cache *c, FILE *fp, const char *path){
-    mt_kv_hdr h;
-    if(fread(&h, sizeof(h), 1, fp) != 1) return -1;
-    if(memcmp(h.magic, "MTKVQ002", 8) != 0) return -1;
-    if(h.n_layers != c->n_layers || h.max_ctx != c->max_ctx || h.kv_dim != c->kv_dim)
-        return -2;
-    if(h.n_used < 0 || h.n_used > h.max_ctx || h.kv_type != c->kv_type)
-        return -2;
+    /* v2 的头是"裸结构体 + 本机字节序"，没有端序/对齐保证。
+       这里不再把文件字节 memcpy 进结构体，改为逐字段按字节解析：
+       先按小端解释，字段对不上再按大端重解一次（兼容大端机器写的历史快照）。 */
+    (void)path;
+    /* 调用方已吃掉 8 字节 magic，这里只剩 6 个 int。（原实现按 32 字节结构体整读，
+       把 magic 一起算进去，偏移错 8 字节 → v2 存档 100% 读失败） */
+    uint8_t raw[24];
+    if(fread(raw, 1, sizeof raw, fp) != sizeof raw) return MT_KV_ERR_IO;
+
+    int32_t f[6];
+    int be = 0;
+    for(int i = 0; i < 6; i++) f[i] = (int32_t)get_le32(raw + 4 * i);
+    if(f[0] != c->n_layers || f[1] != c->max_ctx || f[2] != c->kv_dim){
+        for(int i = 0; i < 6; i++){
+            const uint8_t *p = raw + 4 * i;
+            f[i] = (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                             ((uint32_t)p[2] << 8)  |  (uint32_t)p[3]);
+        }
+        be = 1;
+    }
+    int h_layers = f[0], h_maxctx = f[1], h_kvdim = f[2];
+    int h_used   = f[3], h_slots  = f[4], h_type  = f[5];
+
+    if(h_layers != c->n_layers || h_maxctx != c->max_ctx || h_kvdim != c->kv_dim) return MT_KV_ERR_LAYOUT;
+    if(h_used < 0 || h_used > h_maxctx || h_type != c->kv_type || h_slots != c->n_slots) return MT_KV_ERR_LAYOUT;
+
     int *slots = malloc((size_t)c->n_layers * sizeof(int));
-    if(!slots) return -1;
-    if(fread(slots, sizeof(int), (size_t)c->n_layers, fp) != (size_t)c->n_layers ||
-       h.n_slots != c->n_slots ||
-       memcmp(slots, c->layer_slot, (size_t)c->n_layers * sizeof(int)) != 0){
+    if(!slots) return MT_KV_ERR_IO;
+    for(int i = 0; i < c->n_layers; i++){
+        uint8_t b[4];
+        if(fread(b, 1, 4, fp) != 4){ free(slots); return MT_KV_ERR_CORRUPT; }
+        if(be)
+            slots[i] = (int)(((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                             ((uint32_t)b[2] << 8)  |  (uint32_t)b[3]);
+        else
+            slots[i] = (int)get_le32(b);
+    }
+    if(memcmp(slots, c->layer_slot, (size_t)c->n_layers * sizeof(int)) != 0){
         free(slots);
-        return -2;
+        return MT_KV_ERR_LAYOUT;
     }
     free(slots);
 
@@ -388,34 +411,34 @@ static int kv_load_v2(mt_kv_cache *c, FILE *fp, const char *path){
     size_t total = (size_t)c->n_slots * (size_t)c->max_ctx * rb;
     if(total == 0){ c->n_used = 0; return 0; }
     uint8_t *tmp = malloc(total * 2);
-    if(!tmp) return -1;
+    if(!tmp) return MT_KV_ERR_IO;
     if(fread(tmp, 1, total, fp) != total || fread(tmp + total, 1, total, fp) != total){
         free(tmp);
-        return -3;
+        return MT_KV_ERR_CORRUPT;
     }
     memcpy(c->k, tmp, total);          /* only after everything has been read */
     memcpy(c->v, tmp + total, total);
     free(tmp);
-    c->n_used = h.n_used;
+    c->n_used = h_used;
     return 0;
 }
 
 int mt_kv_load(mt_kv_cache *c, const char *path){
-    if(!c || !path || !c->k || !c->v) return -1;
+    if(!c || !path || !c->k || !c->v) return MT_KV_ERR_IO;
     FILE *fp = fopen(path, "rb");
-    if(!fp) return -1;
+    if(!fp) return MT_KV_ERR_IO;
 
     char magic[8];
-    if(fread(magic, 1, 8, fp) != 8){ fclose(fp); return -1; }
+    if(fread(magic, 1, 8, fp) != 8){ fclose(fp); return MT_KV_ERR_IO; }
     if(memcmp(magic, "MTKVQ002", 8) == 0){
         int rc = kv_load_v2(c, fp, path);
         fclose(fp);
         return rc;
     }
-    if(memcmp(magic, "MTKVQ003", 8) != 0){ fclose(fp); return -4; }
+    if(memcmp(magic, "MTKVQ003", 8) != 0){ fclose(fp); return MT_KV_ERR_MAGIC; }
 
     uint8_t rest[32];
-    if(fread(rest, 1, sizeof rest, fp) != sizeof rest){ fclose(fp); return -3; }
+    if(fread(rest, 1, sizeof rest, fp) != sizeof rest){ fclose(fp); return MT_KV_ERR_CORRUPT; }
     uint32_t n_layers = get_le32(rest +  0), max_ctx = get_le32(rest +  4);
     uint32_t kv_dim   = get_le32(rest +  8), n_slots = get_le32(rest + 12);
     uint32_t kv_type  = get_le32(rest + 16), n_used  = get_le32(rest + 20);
@@ -423,18 +446,18 @@ int mt_kv_load(mt_kv_cache *c, const char *path){
 
     if((int)n_layers != c->n_layers || (int)max_ctx != c->max_ctx ||
        (int)kv_dim != c->kv_dim || (int)n_slots != c->n_slots ||
-       (int)kv_type != c->kv_type) { fclose(fp); return -2; }
-    if(n_used > (uint32_t)c->max_ctx){ fclose(fp); return -2; }
+       (int)kv_type != c->kv_type) { fclose(fp); return MT_KV_ERR_LAYOUT; }
+    if(n_used > (uint32_t)c->max_ctx){ fclose(fp); return MT_KV_ERR_LAYOUT; }
 
     int *slots = malloc((size_t)c->n_layers * sizeof(int));
-    if(!slots){ fclose(fp); return -1; }
+    if(!slots){ fclose(fp); return MT_KV_ERR_IO; }
     for(int i = 0; i < c->n_layers; i++){
         uint8_t b[4];
-        if(fread(b, 1, 4, fp) != 4){ free(slots); fclose(fp); return -3; }
+        if(fread(b, 1, 4, fp) != 4){ free(slots); fclose(fp); return MT_KV_ERR_CORRUPT; }
         slots[i] = (int)get_le32(b);
     }
     if(memcmp(slots, c->layer_slot, (size_t)c->n_layers * sizeof(int)) != 0){
-        free(slots); fclose(fp); return -2;
+        free(slots); fclose(fp); return MT_KV_ERR_LAYOUT;
     }
     free(slots);
 
@@ -444,11 +467,11 @@ int mt_kv_load(mt_kv_cache *c, const char *path){
     if(total == 0){ c->n_used = (int)n_used; fclose(fp); return 0; }
 
     uint8_t *tmp = malloc(total);
-    if(!tmp){ fclose(fp); return -1; }
-    if(fread(tmp, 1, total, fp) != total){ free(tmp); fclose(fp); return -3; }
+    if(!tmp){ fclose(fp); return MT_KV_ERR_IO; }
+    if(fread(tmp, 1, total, fp) != total){ free(tmp); fclose(fp); return MT_KV_ERR_CORRUPT; }
 
     uint32_t got = kv_crc(0xFFFFFFFFu, tmp, total) ^ 0xFFFFFFFFu;
-    if(got != crc){ free(tmp); fclose(fp); return -3; }
+    if(got != crc){ free(tmp); fclose(fp); return MT_KV_ERR_CORRUPT; }
 
     for(int slot = 0; slot < c->n_slots; slot++){
         uint8_t *kd = (uint8_t*)c->k + (size_t)slot * c->max_ctx * rb;

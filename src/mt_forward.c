@@ -274,14 +274,33 @@ static int mt_qwen35_attn_layer(mt_gguf_file *f, const mt_cfg *cfg, mt_kv_cache 
 
  
 
-#define MT_DQC_MAX   128
+#define MT_DQC_MAX   128          /* 旧的固定容量，仅作兼容保留 */
+#define MT_DQC_MAX_HARD 4096      /* 扩容硬上限，防止异常模型把内存吃光 */
 #define MT_DQC_NMAX  65536             
 typedef struct { const void *key; float *v; size_t n; } mt_dqc_entry;
 static int tensor_file_bounds(mt_gguf_file *f, mt_gguf_tensor_info *ti, size_t need);
 static int tensor_nbytes(mt_gguf_tensor_info *ti, size_t *out);
-static mt_dqc_entry g_dqc[MT_DQC_MAX];
+/* 条目表按需扩容：128 条对 24 层模型够，但层数多、张量种类多的模型会顶满，
+   顶满后新张量就永远进不了缓存。这里改成扩容而不是淘汰——
+   淘汰会 free 掉 deq_tensor_borrow 正在使用的指针（use-after-free）。 */
+static mt_dqc_entry *g_dqc = NULL;
 static int g_dqc_cnt = 0;
+static int g_dqc_cap = 0;
 static pthread_mutex_t g_dqc_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* 需在持锁状态下调用；返回 0 成功，-1 扩容失败 */
+static int dqc_reserve_locked(int need){
+    if(need <= g_dqc_cap) return 0;
+    if(need > MT_DQC_MAX_HARD) return -1;
+    int ncap = g_dqc_cap ? g_dqc_cap : 64;
+    while(ncap < need) ncap *= 2;
+    if(ncap > MT_DQC_MAX_HARD) ncap = MT_DQC_MAX_HARD;
+    mt_dqc_entry *np = (mt_dqc_entry*)realloc(g_dqc, (size_t)ncap * sizeof *np);
+    if(!np) return -1;
+    g_dqc = np;
+    g_dqc_cap = ncap;
+    return 0;
+}
 
  
 
@@ -289,6 +308,9 @@ void mt_forward_deq_cache_clear(void){
     pthread_mutex_lock(&g_dqc_mu);
     for(int i = 0; i < g_dqc_cnt; i++) free(g_dqc[i].v);
     g_dqc_cnt = 0;
+    free(g_dqc);
+    g_dqc = NULL;
+    g_dqc_cap = 0;
     pthread_mutex_unlock(&g_dqc_mu);
 }
 
@@ -333,7 +355,7 @@ static float *deq_tensor(mt_gguf_file *f, mt_gguf_tensor_info *t){
 #ifndef MT_NO_DQC
     if(n <= MT_DQC_NMAX){
         pthread_mutex_lock(&g_dqc_mu);
-        if(g_dqc_cnt < MT_DQC_MAX){
+        if(dqc_reserve_locked(g_dqc_cnt + 1) == 0){
             g_dqc[g_dqc_cnt].key = (const void*)t;
             g_dqc[g_dqc_cnt].v   = out;
             g_dqc[g_dqc_cnt].n   = n;
@@ -350,6 +372,59 @@ static float *deq_tensor(mt_gguf_file *f, mt_gguf_tensor_info *t){
     return out;
 }
  
+
+/* 只读借用：直接返回反量化缓存内部指针，调用方**不得 free、不得写入**。
+   返回 NULL 表示不可借用（张量过大/格式不支持），调用方应退回 deq_tensor。
+   用途：每 token 都要用一次的 norm 权重，省掉一次 malloc+memcpy。 */
+static const float *deq_tensor_borrow(mt_gguf_file *f, mt_gguf_tensor_info *t){
+#ifndef MT_NO_DQC
+    if(!f || !t) return NULL;
+    if(t->n_dims < 1 || t->n_dims > 4) return NULL;
+    size_t n = 1;
+    for(uint32_t i = 0; i < t->n_dims; i++){
+        if(t->dims[i] == 0 || n > (size_t)-1 / (size_t)t->dims[i]) return NULL;
+        n *= (size_t)t->dims[i];
+    }
+    if(n == 0 || n > MT_DQC_NMAX) return NULL;
+    pthread_mutex_lock(&g_dqc_mu);
+    for(int i = 0; i < g_dqc_cnt; i++){
+        if(g_dqc[i].key == (const void*)t){
+            const float *p = g_dqc[i].v;
+            pthread_mutex_unlock(&g_dqc_mu);
+            return p;
+        }
+    }
+    pthread_mutex_unlock(&g_dqc_mu);
+
+    int blck = mt_type_blck(t->type), tsz = mt_type_size(t->type);
+    if(blck <= 0 || tsz <= 0 || (n % (size_t)blck) != 0) return NULL;
+    size_t bytes = (n / (size_t)blck) * (size_t)tsz;
+    if(tensor_file_bounds(f, t, bytes) != 0) return NULL;
+    uint8_t *raw = malloc(bytes);
+    float   *out = malloc(n * sizeof(float));
+    if(!raw || !out){ free(raw); free(out); return NULL; }
+    const uint8_t *mm = mt_gguf_tensor_data(f, t);
+    if(mm) memcpy(raw, mm, bytes);
+    else if(mt_gguf_tensor_pread(f, t, raw, bytes) != 0){ free(raw); free(out); return NULL; }
+    if(mt_dequantize_row(t->type, raw, out, (int64_t)n) != 0){ free(raw); free(out); return NULL; }
+    free(raw);
+    pthread_mutex_lock(&g_dqc_mu);
+    if(dqc_reserve_locked(g_dqc_cnt + 1) == 0){
+        g_dqc[g_dqc_cnt].key = (const void*)t;
+        g_dqc[g_dqc_cnt].v   = out;
+        g_dqc[g_dqc_cnt].n   = n;
+        g_dqc_cnt++;
+        pthread_mutex_unlock(&g_dqc_mu);
+        return out;
+    }
+    pthread_mutex_unlock(&g_dqc_mu);
+    free(out);
+    return NULL;
+#else
+    (void)f; (void)t;
+    return NULL;
+#endif
+}
 
 static mt_gguf_tensor_info *find_norm2(mt_gguf_file *f, const char *a, const char *b){
     mt_gguf_tensor_info *t = mt_gguf_find_tensor(f, a);
@@ -416,7 +491,7 @@ float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
      
     if(embed_row(f,te,token_id,n_embd,x)!=0) goto fail;
     { int bad=-1; for(int i=0;i<n_embd;i++) if(!isfinite(x[i])){ bad=i; break; }
-      if(bad>=0){ MT_LOG("[NaN] embedding x[%d]=%f\n", bad, x[bad]); goto fail; } }
+      if(bad>=0){ MT_DIAG("[NaN] embedding x[%d]=%f\n", bad, x[bad]); goto fail; } }
 
      
     Kall = malloc((size_t)(n_kv+1)*kv_dim*sizeof(float));
@@ -483,7 +558,7 @@ float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
         free(w);
         for(int i=0;i<n_embd;i++) x[i] += ffo[i];
         { int bad=0; for(int i=0;i<n_embd;i++) if(!isfinite(x[i])){ bad=1; break; }
-          if(bad){ MT_LOG("[NaN] layer %d attn_out non-finite\n", l); goto fail; } }
+          if(bad){ MT_DIAG("[NaN] layer %d attn_out non-finite\n", l); goto fail; } }
 
          
         snprintf(nm,sizeof(nm),"blk.%d.ffn_norm.weight",l);
@@ -492,7 +567,7 @@ float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
         mt_ref_rms_norm(h, x, w, n_embd, cfg->rms_eps);
         free(w);
         { int bad=-1; for(int i=0;i<n_embd;i++) if(!isfinite(h[i])){ bad=i; break; }
-          if(bad>=0){ MT_LOG("[NaN] layer %d norm h[%d]=%f\n", l, bad, h[bad]); goto fail; } }
+          if(bad>=0){ MT_DIAG("[NaN] layer %d norm h[%d]=%f\n", l, bad, h[bad]); goto fail; } }
 
         snprintf(nm,sizeof(nm),"blk.%d.ffn_gate.weight",l);
         w = deq_tensor(f, mt_gguf_find_tensor(f,nm));
@@ -508,7 +583,9 @@ float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
 
         { double _se0 = _now_ms();
           mt_ref_silu(gt, n_ff);
-          for(int i=0;i<n_ff;i++) gt[i] *= up[i];
+          { float *restrict _g = gt;
+          const float *restrict _u = up;
+          for(int i=0;i<n_ff;i++) _g[i] *= _u[i]; }
           g_t_ele += _now_ms() - _se0; }
 
         snprintf(nm,sizeof(nm),"blk.%d.ffn_down.weight",l);
@@ -573,18 +650,26 @@ fail:
 
  
 
-static int g_ngl = 0;
-static int g_current_layer = 0;
-int g_force_f32 = 0;
+/* 运行时状态集中存放。当前仍是进程单实例，但读写都走 g_rt，
+   今后要支持多实例只需替换 g_rt 的取用方式，不用再逐个改引用点。 */
+typedef struct {
+    int ngl;             /* 卸载到 GPU 的层数 */
+    int current_layer;   /* 当前正在计算的层，供后端回调取用 */
+    int force_f32;       /* 强制走 f32 参考实现 */
+} mt_rt_state;
+static mt_rt_state g_rt;
+
+#define g_ngl           (g_rt.ngl)
+#define g_current_layer (g_rt.current_layer)
+#define g_force_f32     (g_rt.force_f32)
 void mt_forward_set_ngl(int n){ g_ngl = n;
     if(n > 0 && !mt_gpu_ready())
         mt_log_emit("[gpu] requested ngl=%d but no usable GPU backend; falling back to CPU\n", n);
     MT_LOG("[forward] set_ngl(%d)->g_ngl=%d\n", n, g_ngl); }
 void mt_forward_set_force_f32(int v){
-    g_force_f32 = v;
-    extern void mt_ref_set_force_f32(int);
-    mt_ref_set_force_f32(v);
+    g_force_f32 = v;      /* ref 侧不再镜像保存，读取一律走 g_force_f32 */
 }
+int mt_forward_get_force_f32(void){ return g_force_f32; }
 
 static int mt_q4_cache_get(mt_gguf_file *f, mt_gguf_tensor_info *ti,
                            int rows, int cols, const void **out_w, unsigned *out_type);
@@ -668,7 +753,7 @@ static float *gpt2_step_impl(mt_gguf_file *f, const mt_cfg *cfg,
     mt_gguf_tensor_info *te = mt_gguf_find_tensor(f, "token_embd.weight");
     if(!te) goto fail;
     mt_gguf_tensor_info *tp = mt_gguf_find_tensor(f, "position_embd.weight");
-    if(!tp){ MT_LOG("[gpt2] position_embd.weight not found\n"); goto fail; }
+    if(!tp){ MT_DIAG("[gpt2] position_embd.weight not found\n"); goto fail; }
 
     x    = malloc((size_t)n_embd*sizeof(float));
     h    = malloc((size_t)n_embd*sizeof(float));
@@ -711,8 +796,9 @@ static float *gpt2_step_impl(mt_gguf_file *f, const mt_cfg *cfg,
 
          
         { double _sk0 = _now_ms();
-          mt_kv_store(kvc, l, pos, k, v);
-          g_t_kv += _now_ms() - _sk0; }
+          int _kr = mt_kv_store(kvc, l, pos, k, v);
+          g_t_kv += _now_ms() - _sk0;
+          if(_kr != 0){ MT_DIAG("[kv] store failed layer=%d pos=%d rc=%d\n", l, pos, _kr); goto fail; } }
 
          
         if(mt_ref_attention(q, mt_kv_layer_f32(kvc,l,0), mt_kv_layer_f32(kvc,l,1), ao,
@@ -754,7 +840,7 @@ static float *gpt2_step_impl(mt_gguf_file *f, const mt_cfg *cfg,
      
     mt_gguf_tensor_info *t_on = mt_gguf_find_tensor(f, "output_norm.weight");
     if(!t_on) t_on = mt_gguf_find_tensor(f, "output.norm.weight");
-    if(!t_on){ MT_LOG("[gpt2] output_norm.weight not found\n"); goto fail; }
+    if(!t_on){ MT_DIAG("[gpt2] output_norm.weight not found\n"); goto fail; }
     w_on = deq_tensor(f, t_on);
     if(!w_on) goto fail;
     b_on = deq_tensor(f, mt_gguf_find_tensor(f, "output_norm.bias"));
@@ -916,14 +1002,21 @@ static int mt_q4_cache_get(mt_gguf_file *f, mt_gguf_tensor_info *ti,
 static void mt_out_q4_exact_top(mt_gguf_file *f, mt_gguf_tensor_info *te,
                                 const float *h, float *logits, int vocab,
                                 int n_embd){
-    const char *env = getenv("MT_OUT_Q4_EXACT");
-    if(env && env[0] == '0') return;
-    int K = 64;
-    const char *ke = getenv("MT_OUT_Q4_TOPK");
-    if(ke && ke[0]){
-        int v = atoi(ke);
-        if(v >= 1 && v <= 4096) K = v;
+    /* 同上：输出层每 token 都会走这里，开关只读一次 */
+    static int k_cfg = -1, exact_off = 0;
+    if(k_cfg < 0){
+        const char *e = getenv("MT_OUT_Q4_EXACT");
+        exact_off = (e && e[0] == '0') ? 1 : 0;
+        int kv_ = 64;
+        const char *ke = getenv("MT_OUT_Q4_TOPK");
+        if(ke && ke[0]){
+            int v = atoi(ke);
+            if(v >= 1 && v <= 4096) kv_ = v;
+        }
+        __atomic_store_n(&k_cfg, kv_, __ATOMIC_RELAXED);
     }
+    if(exact_off) return;
+    int K = k_cfg;
     if(K > vocab) K = vocab;
 
     const uint8_t *src = mt_gguf_tensor_data(f, te);
@@ -987,10 +1080,14 @@ static int mt_fast_output_q4(mt_gguf_file *f, mt_gguf_tensor_info *te,
       if(mt_q4_cache_get(f, te, vocab, n_embd, &q4w, &q4t) && q4w){
           *out_w = q4w; *out_type = q4t; return 1;
       } }
-    const char *env = getenv("MT_OUT_Q4");
-     
-
-    if(!env || env[0] != '1') return 0;
+    static int out_q4_on = -1;
+    int _q4 = __atomic_load_n(&out_q4_on, __ATOMIC_RELAXED);
+    if(_q4 < 0){
+        const char *e = getenv("MT_OUT_Q4");
+        _q4 = (e && e[0] == '1') ? 1 : 0;
+        __atomic_store_n(&out_q4_on, _q4, __ATOMIC_RELAXED);
+    }
+    if(!_q4) return 0;
     if(te->type != MT_GGML_TYPE_Q5_0 && te->type != MT_GGML_TYPE_Q8_0) return 0;
     const uint8_t *src = mt_gguf_tensor_data(f, te);
     if(!src) return 0;
@@ -1091,13 +1188,15 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
         { static int _l=0; if(!_l){ MT_LOG("[use_gpu] l=%d g_ngl=%d ready=%d force_f32=%d use=%d\n", l, g_ngl, mt_gpu_ready(), g_force_f32, use_gpu); _l=1; } }
         double _sn0 = _now_ms();
         snprintf(nm,sizeof(nm),"blk.%d.attn_norm.weight",l);
-        float *w = deq_tensor(f, mt_gguf_find_tensor(f,nm));
-        if(!w) goto fail;
-        mt_ref_rms_norm(h, x, w, n_embd, cfg->rms_eps);
-        free(w);
+        { const float *wn = deq_tensor_borrow(f, mt_gguf_find_tensor(f,nm));
+          float *wn_own = NULL;
+          if(!wn){ wn_own = deq_tensor(f, mt_gguf_find_tensor(f,nm)); wn = wn_own; }
+          if(!wn) goto fail;
+          mt_ref_rms_norm(h, x, wn, n_embd, cfg->rms_eps);
+          free(wn_own); }
         g_t_norm += _now_ms() - _sn0;
         { int bad=-1; for(int i=0;i<n_embd;i++) if(!isfinite(h[i])){ bad=i; break; }
-          if(bad>=0){ MT_LOG("[NaN] layer %d norm h[%d]=%f\n", l, bad, h[bad]); goto fail; } }
+          if(bad>=0){ MT_DIAG("[NaN] layer %d norm h[%d]=%f\n", l, bad, h[bad]); goto fail; } }
 
         snprintf(nm,sizeof(nm),"blk.%d.attn_q.weight",l);
         if(use_gpu && mt_gpu_tensor_supported(nm) &&
@@ -1127,7 +1226,9 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
         mt_ref_rope_impl(q, k, n_heads, n_kv_h, head_dim, pos, cfg->rope_theta, cfg->rope_type, cfg->partial_rotary_factor);
 
          
-        mt_kv_store(kvc, l, pos, k, v);
+        if(mt_kv_store(kvc, l, pos, k, v) != 0){
+            MT_DIAG("[kv] store failed layer=%d pos=%d\n", l, pos); goto fail;
+        }
 
          
         if(mt_ref_attention(q, mt_kv_layer_f32(kvc,l,0), mt_kv_layer_f32(kvc,l,1), ao,
@@ -1138,14 +1239,19 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
            mt_gpu_matvec(nm, ao, ffo, n_embd, n_heads*head_dim)==0){}
         else if(mt_matvec_tensor(f, nm, ao, ffo, n_embd, n_heads*head_dim)!=0) goto fail;
         { double _se1 = _now_ms();
-          for(int i=0;i<n_embd;i++) x[i] += ffo[i];
+          { float *restrict _x = x;
+            const float *restrict _f = ffo;
+            for(int i=0;i<n_embd;i++) _x[i] += _f[i]; }
           g_t_ele += _now_ms() - _se1; }
 
         double _sn1 = _now_ms();
         snprintf(nm,sizeof(nm),"blk.%d.ffn_norm.weight",l);
-        w = deq_tensor(f, mt_gguf_find_tensor(f,nm));
-        if(!w) goto fail;
-        mt_ref_rms_norm(h, x, w, n_embd, cfg->rms_eps); free(w);
+        { const float *wn = deq_tensor_borrow(f, mt_gguf_find_tensor(f,nm));
+          float *wn_own = NULL;
+          if(!wn){ wn_own = deq_tensor(f, mt_gguf_find_tensor(f,nm)); wn = wn_own; }
+          if(!wn) goto fail;
+          mt_ref_rms_norm(h, x, wn, n_embd, cfg->rms_eps);
+          free(wn_own); }
         g_t_norm += _now_ms() - _sn1;
 
         snprintf(nm,sizeof(nm),"blk.%d.ffn_gate.weight",l);
@@ -1159,14 +1265,18 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
         else if(mt_matvec_tensor(f, nm, h, up, n_ff, n_embd)!=0) goto fail;
 
         mt_ref_silu(gt, n_ff);
-        for(int i=0;i<n_ff;i++) gt[i] *= up[i];
+        { float *restrict _g = gt;
+          const float *restrict _u = up;
+          for(int i=0;i<n_ff;i++) _g[i] *= _u[i]; }
 
         snprintf(nm,sizeof(nm),"blk.%d.ffn_down.weight",l);
         if(use_gpu && mt_gpu_tensor_supported(nm) &&
            mt_gpu_matvec(nm, gt, ffo, n_embd, n_ff)==0){}
         else if(mt_matvec_tensor(f, nm, gt, ffo, n_embd, n_ff)!=0) goto fail;
         { double _se1 = _now_ms();
-          for(int i=0;i<n_embd;i++) x[i] += ffo[i];
+          { float *restrict _x = x;
+            const float *restrict _f = ffo;
+            for(int i=0;i<n_embd;i++) _x[i] += _f[i]; }
           g_t_ele += _now_ms() - _se1; }
     }
 
@@ -1174,7 +1284,7 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
 
     mt_gguf_tensor_info *t_on = mt_gguf_find_tensor(f, "output.norm.weight");
     if(!t_on) t_on = mt_gguf_find_tensor(f, "output_norm.weight");
-    if(!t_on){ MT_LOG("[step] output (norm) weight not found\n"); goto fail; }
+    if(!t_on){ MT_DIAG("[step] output (norm) weight not found\n"); goto fail; }
     w_on = deq_tensor(f, t_on);
     if(!w_on) goto fail;
     MT_LOG("[on w] first8: %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
@@ -1205,6 +1315,12 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
         if(_q4 && _ok) mt_out_q4_exact_top(f, te, h, logits, vocab, n_embd);
         if(!_ok){
             int blck_ = mt_type_blck(te->type), tsz_ = mt_type_size(te->type);
+            /* 行字节数必须是整块：n_embd 不能整除 blck 时行会错位，宁可失败也不静默算错 */
+            if(blck_ <= 0 || tsz_ <= 0 || (n_embd % blck_) != 0){
+                MT_DIAG("[out] bad tensor width: n_embd=%d blck=%d tsz=%d type=%d\n",
+                       n_embd, blck_, tsz_, (int)te->type);
+                goto fail;
+            }
             int rb_ = (n_embd/blck_)*tsz_;
             int batch = 256;
             float *te_batch = malloc((size_t)batch*n_embd*sizeof(float));
@@ -1560,7 +1676,9 @@ static int mt_qwen35_attn_layer(mt_gguf_file *f, const mt_cfg *cfg, mt_kv_cache 
 
     mt_ref_rope_impl(q, k, n_heads, n_kv_h, hd, pos, cfg->rope_theta,
                      cfg->rope_type, cfg->partial_rotary_factor);
-    mt_kv_store(kvc, l, pos, k, v);
+    if(mt_kv_store(kvc, l, pos, k, v) != 0){
+        MT_DIAG("[kv] store failed layer=%d pos=%d\n", l, pos); goto done;
+    }
     if(mt_ref_attention(q, mt_kv_layer_f32(kvc,l,0), mt_kv_layer_f32(kvc,l,1), ao,
                         n_heads, n_kv_h, hd, pos+1) != 0) goto done;
 
@@ -1812,7 +1930,10 @@ static float *mt_forward_batch_hybrid(mt_gguf_file *f, const mt_cfg *cfg,
                                   K + (size_t)b*kv_dim + (size_t)hh*hd, kn, hd, cfg->rms_eps);
               mt_ref_rope_impl(q, K + (size_t)b*kv_dim, n_heads, n_kv_h, hd, pos,
                                cfg->rope_theta, cfg->rope_type, cfg->partial_rotary_factor);
-              mt_kv_store(kvc, l, pos, K + (size_t)b*kv_dim, V + (size_t)b*kv_dim);
+              if(mt_kv_store(kvc, l, pos, K + (size_t)b*kv_dim, V + (size_t)b*kv_dim) != 0){
+                  MT_DIAG("[kv] store failed layer=%d pos=%d (batch)\n", l, pos);
+                  free(qn); free(kn); goto fail;
+              }
               if(mt_ref_attention(q, mt_kv_layer_f32(kvc,l,0), mt_kv_layer_f32(kvc,l,1),
                                   AO + (size_t)b*q_dim, n_heads, n_kv_h, hd, pos+1) != 0){
                   free(qn); free(kn); goto fail;
@@ -1982,7 +2103,10 @@ float *mt_forward_batch(mt_gguf_file *f, const mt_cfg *cfg,
 
          
         for(int b2=0;b2<n;b2++){
-            mt_kv_store(kvc, l, start_pos+b2, K+(size_t)b2*kv_dim, V+(size_t)b2*kv_dim);
+            if(mt_kv_store(kvc, l, start_pos+b2, K+(size_t)b2*kv_dim, V+(size_t)b2*kv_dim) != 0){
+                MT_DIAG("[kv] store failed layer=%d pos=%d (batch)\n", l, start_pos+b2);
+                goto fail;
+            }
         }
 
          

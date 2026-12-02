@@ -27,7 +27,6 @@ void mt_ref_set_threads(int n);
 void mt_ref_parallel(void (*fn)(void *ctx, int tid, int begin, int end),
                      void *ctx, int n_items);
 const char *mt_ref_bind_info(void);
-void mt_ref_set_force_f32(int v);
 int  mt_ref_get_threads(void);
 extern double g_t_mv, g_t_at;
 extern double g_t_norm, g_t_rope, g_t_kv, g_t_ele, g_t_head;
