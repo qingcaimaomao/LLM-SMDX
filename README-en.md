@@ -145,8 +145,8 @@ Test setup
 - 64 generated tokens
 - Temperature 0
 
-- OPPO R15 standard edition / Helio P60 / 4 cores / 6GB RAM / no GPU / 8.52 tok/s (NEON)
-- x86_64 cloud host / AMD EPYC 9Y24 / 2 vCPU / 4GB RAM / no GPU / 16.1 tok/s (portable build, runtime AVX2 dispatch)
+- OPPO R15 standard edition / Helio P60 / 4 cores / 6GB RAM / no GPU / 9.69 tok/s (NEON)
+- x86_64 cloud host / AMD EPYC 9Y24 / 2 vCPU / 4GB RAM / no GPU / 31.47 tok/s (portable build, runtime AVX2 dispatch)
 
 ## Build options
 

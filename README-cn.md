@@ -146,8 +146,8 @@ HTTP 服务
 - 生成 64 tokens
 - 温度 0
 
-- OPPO R15 普通版 / Helio P60 / 4 核 / 6GB 内存 / 无 GPU / 8.52 tok/s(NEON)
-- x86_64 云主机 / AMD EPYC 9Y24 / 2 vCPU / 4GB 内存 / 无 GPU / 16.1 tok/s(AVX2 自动派发)
+- OPPO R15 普通版 / Helio P60 / 4 核 / 6GB 内存 / 无 GPU / 9.69 tok/s(NEON)
+- x86_64 云主机 / AMD EPYC 9Y24 / 2 vCPU / 4GB 内存 / 无 GPU / 31.47 tok/s(AVX2 自动派发)
 
 ## 构建选项
 

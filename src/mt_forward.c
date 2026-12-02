@@ -1069,9 +1069,7 @@ static int mt_fast_output_q4(mt_gguf_file *f, mt_gguf_tensor_info *te,
                              int vocab, int n_embd, const void **out_w,
                              unsigned *out_type){
     *out_w = NULL; *out_type = te ? te->type : 0;
-#if !defined(__ARM_NEON)
-     
-
+#if 0 /* x86 同样可用：输出层单次读取 138MB，转 Q4_0 后 77MB，top-K 再由原格式精确回算 */
     (void)f; (void)te; (void)vocab; (void)n_embd;
     return 0;
 #endif
@@ -1084,7 +1082,7 @@ static int mt_fast_output_q4(mt_gguf_file *f, mt_gguf_tensor_info *te,
     int _q4 = __atomic_load_n(&out_q4_on, __ATOMIC_RELAXED);
     if(_q4 < 0){
         const char *e = getenv("MT_OUT_Q4");
-        _q4 = (e && e[0] == '1') ? 1 : 0;
+        _q4 = (e && e[0] == '1') ? 1 : 0;   /* 默认关：本机实测 Q8_0 内核对 89MB 更划算 */
         __atomic_store_n(&out_q4_on, _q4, __ATOMIC_RELAXED);
     }
     if(!_q4) return 0;
@@ -1301,20 +1299,33 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
     if(!logits) goto fail;
     {    
 
-        const uint8_t *te_mm = mt_gguf_tensor_data(f,te);
+        /* 输出层默认用 token_embd（tied 模型里与 output.weight 同一份权重，
+           但 GGUF 里两者量化类型不同，字节数差很多）。MT_LMHEAD=output 可切回
+           output.weight，用于和别的实现做同口径对比。 */
+        mt_gguf_tensor_info *te_lm = te;
+        { static int lm_out = -1;
+          if(lm_out < 0){
+              const char *e = getenv("MT_LMHEAD");
+              lm_out = (e && (e[0]=='o' || e[0]=='O')) ? 1 : 0;
+          }
+          if(lm_out){
+              mt_gguf_tensor_info *to = mt_gguf_find_tensor(f, "output.weight");
+              if(to) te_lm = to;
+          } }
+        const uint8_t *te_mm = mt_gguf_tensor_data(f,te_lm);
         const void *out_w = te_mm;
-        unsigned out_type = te->type;
+        unsigned out_type = te_lm->type;
         int _q4 = 0;
         if(!g_force_f32 && te_mm){
-            _q4 = mt_fast_output_q4(f, te, vocab, n_embd, &out_w, &out_type);
-            if(!_q4){ out_w = te_mm; out_type = te->type; }
+            _q4 = mt_fast_output_q4(f, te_lm, vocab, n_embd, &out_w, &out_type);
+            if(!_q4){ out_w = te_mm; out_type = te_lm->type; }
         }
         int _ok = 0;
         if(!g_force_f32 && out_w && (!_q4 || out_type == MT_GGML_TYPE_Q4_0 || out_type == MT_GGML_TYPE_Q4_0_PACKED))
             _ok = (mt_ref_matvec_quant(out_w, out_type, h, logits, vocab, n_embd) == 0);
-        if(_q4 && _ok) mt_out_q4_exact_top(f, te, h, logits, vocab, n_embd);
+        if(_q4 && _ok) mt_out_q4_exact_top(f, te_lm, h, logits, vocab, n_embd);
         if(!_ok){
-            int blck_ = mt_type_blck(te->type), tsz_ = mt_type_size(te->type);
+            int blck_ = mt_type_blck(te_lm->type), tsz_ = mt_type_size(te_lm->type);
             /* 行字节数必须是整块：n_embd 不能整除 blck 时行会错位，宁可失败也不静默算错 */
             if(blck_ <= 0 || tsz_ <= 0 || (n_embd % blck_) != 0){
                 MT_DIAG("[out] bad tensor width: n_embd=%d blck=%d tsz=%d type=%d\n",

@@ -807,19 +807,16 @@ int main(int argc, char **argv){
                 if(stop_tok || special_tok){
                      
 
-                    free(logits);
-                    logits = NULL;
                     { double _tf1 = _cli_now_ms();
-                      logits = mt_forward_step(f, &cfg, kv, next, pos);
+                      logits = mt_forward_step_into(f, &cfg, kv, next, pos, logits);
                       g_t_step += _cli_now_ms() - _tf1; }
                     if(logits) pos++;
                     else gen_ok = 0;
                     break;
                 }
                 if(pos >= a.ctx-1) break;
-                free(logits);
                 { double _tf0 = _cli_now_ms();
-                  logits = mt_forward_step(f, &cfg, kv, next, pos);
+                  logits = mt_forward_step_into(f, &cfg, kv, next, pos, logits);
                   g_t_step += _cli_now_ms() - _tf0; }
                 if(!logits){ gen_ok=0; break; }
                 pos++;

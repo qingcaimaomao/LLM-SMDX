@@ -361,6 +361,7 @@ static void *mt_mv_worker(void *p){
 #endif
         for(int r=t->row_start; r<t->row_end; r+=st){
             const uint8_t *row = Wb + (size_t)r * rstride;
+            if (r + 2 < t->row_end) __builtin_prefetch(row + 2*rstride, 0, 3);
             t->y[r] = vec_dot_dispatch(row, t->type, t->a_k, t->a_0, nblk);
         }
     } else if(t->quantized){
@@ -416,9 +417,12 @@ static pthread_cond_t  g_pool_done = PTHREAD_COND_INITIALIZER;
 static int             g_pool_epoch = 0;
 static int             g_pool_done_count = 0;
 static int             g_pool_shutdown = 0;
-static mt_mv_task      g_slots[MT_MAX_WORKERS];
+static mt_mv_task      g_slots[2][MT_MAX_WORKERS];
+static int             g_slot_buf = 0;
+static volatile int    g_pool_ack = 0;
 static int             g_nslots = 0;
 static int             g_pool_ready = 0;    
+static int             g_pool_parked = 0;   /* 已停在 g_pool_go 上的 worker 数 */
 static pthread_cond_t  g_pool_ready_cv = PTHREAD_COND_INITIALIZER;
 
 static char g_bind_info[80] = ""; 
@@ -458,10 +462,10 @@ static void mt_bind_core(int is_big, int idx){
 
     int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if(ncpu < 2) return;
-    int lo   = is_big ? ncpu / 2 : 0;
-    int span = is_big ? (ncpu - lo) : ((ncpu + 1) / 2);
-    if(span < 1) span = 1;
-    int cpu = (idx < 0) ? lo : lo + (idx % span);
+    /* main -> cpu 0, worker i -> cpu 1+(i mod (ncpu-1)); keeps the two hot
+       threads on distinct cores even on a 2-core cgroup quota. */
+    (void)is_big;
+    int cpu = (idx < 0) ? 0 : (1 + (idx % (ncpu - 1)));
     cpu_set_t s; CPU_ZERO(&s); CPU_SET(cpu, &s);
     syscall(SYS_sched_setaffinity, 0, sizeof(cpu_set_t), &s);
 #endif
@@ -480,23 +484,36 @@ static void *mt_worker_loop(void *p){
     pthread_cond_signal(&g_pool_ready_cv);
     pthread_mutex_unlock(&g_pool_mu);
     while(1){
-        pthread_mutex_lock(&g_pool_mu);
-        while(local_epoch == g_pool_epoch && !g_pool_shutdown)
-            pthread_cond_wait(&g_pool_go, &g_pool_mu);
-        if(g_pool_shutdown){ pthread_mutex_unlock(&g_pool_mu); return NULL; }
-        local_epoch = g_pool_epoch;
-        int do_task = (tid < g_nslots);
-        mt_mv_task task;
-        if(do_task) task = g_slots[tid];
-        pthread_mutex_unlock(&g_pool_mu);
-        if(do_task){
-            mt_mv_worker(&task);
+        int spins = 0, e;
+        for(;;){
+            e = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
+            if(e != local_epoch) break;
+            if(__atomic_load_n(&g_pool_shutdown, __ATOMIC_RELAXED)){ return NULL; }
+            if(++spins < 40000000){
+#if defined(__x86_64__) || defined(__i386__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+                continue;
+            }
             pthread_mutex_lock(&g_pool_mu);
-            g_pool_done_count++;
-            if(g_pool_done_count >= g_nslots)
-                pthread_cond_signal(&g_pool_done);
+            g_pool_parked++;
+            while(local_epoch == g_pool_epoch && !g_pool_shutdown)
+                pthread_cond_wait(&g_pool_go, &g_pool_mu);
+            g_pool_parked--;
+            int sd = g_pool_shutdown;
+            spins = 0;
             pthread_mutex_unlock(&g_pool_mu);
+            if(sd) return NULL;
         }
+        local_epoch = e;
+        int buf = (e - 1) & 1;
+        int ns = g_nslots;
+        if(tid < ns){
+            mt_mv_task task = g_slots[buf][tid];
+            mt_mv_worker(&task);
+        }
+        __atomic_fetch_add(&g_pool_done_count, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_pool_ack, 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -563,13 +580,15 @@ static void mt_pool_init(int n){
       snprintf(_b, sizeof _b, MTC_DIM "[pool] workers=%d + main=%d, bind=%s" MTC_RST "\n",
                g_nworkers, g_nworkers + 1, g_bind_info[0] ? g_bind_info : "?");
       mt_logline(_b); }
+    /* workers start parked: ack == nworkers so the first dispatch passes */
+    __atomic_store_n(&g_pool_ack, g_nworkers, __ATOMIC_RELEASE);
 }
 
  
 
 static void mt_split_rows(int rows, int nt, int *cnt){
     if(nt <= 0) return;
-    const double WB = 2.4, WL = 1.0;
+    const double WB = 1.0, WL = 1.0;
     int nb = 0;
     for(int i = 0; i < nt; i++) if(i == nt-1 || i < g_nbig_workers) nb++;
     if(nb == 0 || nb == nt){                  
@@ -592,78 +611,99 @@ static void mt_split_rows(int rows, int nt, int *cnt){
     }
 }
 
+/* 慢路径等待：worker 只在完成时自增 done_count，从不 signal；
+   用带超时的条件变量把自己叫回来重查，避免长任务永远睡死。 */
+static void mt_wait_done(int nslots){
+    struct timespec ts;
+    while(__atomic_load_n(&g_pool_done_count, __ATOMIC_ACQUIRE) < nslots){
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 3 * 1000 * 1000;
+        if(ts.tv_nsec >= 1000000000){ ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        pthread_mutex_lock(&g_pool_mu);
+        if(__atomic_load_n(&g_pool_done_count, __ATOMIC_ACQUIRE) < nslots)
+            pthread_cond_timedwait(&g_pool_done, &g_pool_mu, &ts);
+        pthread_mutex_unlock(&g_pool_mu);
+    }
+}
+
 static void mt_pool_run(mt_mv_task *tasks, int n){
     if(n < 1) return;
-    if(n == 1){
-        mt_mv_worker(&tasks[0]);
-        return;
-    }
+    if(n == 1){ mt_mv_worker(&tasks[0]); return; }
     int total = g_nworkers + 1;
     if(n > total) n = total;
     int nworkers_used = n - 1;
 
-    pthread_mutex_lock(&g_pool_mu);
-    memcpy(g_slots, tasks + 1, (size_t)nworkers_used * sizeof(mt_mv_task));
+    /* Every worker from the previous round must have parked before we touch
+       the slot array again; ack is bumped once per worker per round. */
+    {   int spins = 0;
+        while(__atomic_load_n(&g_pool_ack, __ATOMIC_ACQUIRE) < g_nworkers){
+            if(__atomic_load_n(&g_pool_shutdown, __ATOMIC_RELAXED)) return;
+            if(++spins < 30000000){
+#if defined(__x86_64__) || defined(__i386__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+                continue;
+            }
+            mt_wait_done(g_nworkers);
+            break;
+        }
+    }
+
+    int buf = g_slot_buf;
+    memcpy(g_slots[buf], tasks + 1, (size_t)nworkers_used * sizeof(mt_mv_task));
     g_nslots = nworkers_used;
     g_pool_done_count = 0;
-    g_pool_epoch++;
-    pthread_cond_broadcast(&g_pool_go);
-    pthread_mutex_unlock(&g_pool_mu);
+    __atomic_store_n(&g_pool_ack, 0, __ATOMIC_RELEASE);
+    g_slot_buf = buf ^ 1;
+    __atomic_store_n(&g_pool_epoch, g_pool_epoch + 1, __ATOMIC_RELEASE);
+    /* 空闲超时的 worker 停在条件变量上，epoch 变化不会把它们叫醒：有 park 才广播 */
+    if(__atomic_load_n(&g_pool_parked, __ATOMIC_RELAXED) > 0){
+        pthread_mutex_lock(&g_pool_mu);
+        pthread_cond_broadcast(&g_pool_go);
+        pthread_mutex_unlock(&g_pool_mu);
+    }
 
-     
     mt_mv_worker(&tasks[0]);
 
-    pthread_mutex_lock(&g_pool_mu);
-    while(g_pool_done_count < g_nslots)
-        pthread_cond_wait(&g_pool_done, &g_pool_mu);
-    pthread_mutex_unlock(&g_pool_mu);
+    {   volatile int *dc = (volatile int *)&g_pool_done_count;
+        int spins = 0;
+        while(*dc < g_nslots){
+            if(__atomic_load_n(&g_pool_shutdown, __ATOMIC_RELAXED)) return;
+            if(++spins < 300000){
+#if defined(__x86_64__) || defined(__i386__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+                continue;
+            }
+            mt_wait_done(g_nslots);
+            break;
+        }
+    }
 }
 
 static int g_want_threads = 4;
 
- 
-
 void mt_ref_parallel(void (*fn)(void *ctx, int tid, int begin, int end),
                      void *ctx, int n_items){
     if(!fn || n_items <= 0) return;
-     
-
-     
-
-    { static int _self_bound = 0;
-      if(!_self_bound && g_nworkers > 0 && getenv("MT_BIND_MAIN")){
-          mt_bind_self_big_core(); _self_bound = 1;
-      } }
     mt_pool_init(g_want_threads);
     int total = g_nworkers + 1;
     if(total > n_items) total = n_items;
     if(total <= 1){ fn(ctx, 0, 0, n_items); return; }
+
     int per = n_items / total, rem = n_items % total;
-    int cnts[MT_MAX_WORKERS];
+    int cnts[MT_MAX_WORKERS + 1];
     for(int i = 0; i < total; i++) cnts[i] = per + (i < rem ? 1 : 0);
 
-    pthread_mutex_lock(&g_pool_mu);
-    int nw = total - 1;
-    int b = cnts[0];
-    for(int i = 0; i < nw; i++){
-        mt_mv_task *t = &g_slots[i];
-        memset(t, 0, sizeof(*t));
-        t->gfn = fn; t->gctx = ctx;
-        t->gbegin = b; t->gend = b + cnts[i+1];
-        b += cnts[i+1];
+    mt_mv_task tasks[MT_MAX_WORKERS + 1];
+    int b = 0;
+    for(int i = 0; i < total; i++){
+        memset(&tasks[i], 0, sizeof(tasks[i]));
+        tasks[i].gfn = fn; tasks[i].gctx = ctx;
+        tasks[i].gbegin = b; tasks[i].gend = b + cnts[i];
+        b += cnts[i];
     }
-    g_nslots = nw;
-    g_pool_done_count = 0;
-    g_pool_epoch++;
-    pthread_cond_broadcast(&g_pool_go);
-    pthread_mutex_unlock(&g_pool_mu);
-
-    fn(ctx, 0, 0, cnts[0]);           
-
-    pthread_mutex_lock(&g_pool_mu);
-    while(g_pool_done_count < g_nslots)
-        pthread_cond_wait(&g_pool_done, &g_pool_mu);
-    pthread_mutex_unlock(&g_pool_mu);
+    mt_pool_run(tasks, total);
 }
 
 void mt_ref_set_threads(int n){
