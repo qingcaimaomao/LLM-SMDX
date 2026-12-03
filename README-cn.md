@@ -23,6 +23,11 @@
 [![C](https://img.shields.io/badge/C-A8B9CC?style=flat-square&logo=c&logoColor=white)](https://en.cppreference.com/w/c)
 [![GLSL](https://img.shields.io/badge/GLSL-5586A4?style=flat-square&logo=opengl&logoColor=white)](https://www.khronos.org/opengl/wiki/OpenGL_Shading_Language)
 [![Vulkan](https://img.shields.io/badge/Vulkan-AC162C?style=flat-square&logo=vulkan&logoColor=white)](https://www.khronos.org/vulkan/)
+[![GCC](https://img.shields.io/badge/GCC-388D3F?style=for-the-badge&logo=gnu&logoColor=white)](https://gcc.gnu.org/)
+[![Clang](https://img.shields.io/badge/Clang-262D3A?style=for-the-badge&logo=llvm&logoColor=white)](https://clang.llvm.org/)
+[![Android](https://img.shields.io/badge/Android-34A853?style=for-the-badge&logo=android&logoColor=white)](https://www.android.com/)
+[![Termux](https://img.shields.io/badge/Termux-000000?style=for-the-badge&logo=terminal&logoColor=white)](https://termux.com/)
+[![GGUF](https://img.shields.io/badge/GGUF-gray?style=for-the-badge)](https://github.com/ggerganov/ggml)
 
 <p align="center">
   用 C 实现的 GGUF / .mtmd 推理运行时<br>

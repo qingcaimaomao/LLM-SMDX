@@ -8,7 +8,23 @@
   <b>当前构建 LLM-SMDX</b>
 </p>
 
+## 文档
+
+- 中文文档 [README-cn.md](README-cn.md)
+- English documentation [README-en.md](README-en.md)
+
 ## 项目简介
+
+[![sh](https://img.shields.io/badge/sh-4EAA25?style=flat-square&logo=gnubash&logoColor=white)](https://www.gnu.org/software/bash/)
+[![CUDA](https://img.shields.io/badge/CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
+[![C](https://img.shields.io/badge/C-A8B9CC?style=flat-square&logo=c&logoColor=white)](https://en.cppreference.com/w/c)
+[![GLSL](https://img.shields.io/badge/GLSL-5586A4?style=flat-square&logo=opengl&logoColor=white)](https://www.khronos.org/opengl/wiki/OpenGL_Shading_Language)
+[![Vulkan](https://img.shields.io/badge/Vulkan-AC162C?style=flat-square&logo=vulkan&logoColor=white)](https://www.khronos.org/vulkan/)
+[![GCC](https://img.shields.io/badge/GCC-388D3F?style=for-the-badge&logo=gnu&logoColor=white)](https://gcc.gnu.org/)
+[![Clang](https://img.shields.io/badge/Clang-262D3A?style=for-the-badge&logo=llvm&logoColor=white)](https://clang.llvm.org/)
+[![Android](https://img.shields.io/badge/Android-34A853?style=for-the-badge&logo=android&logoColor=white)](https://www.android.com/)
+[![Termux](https://img.shields.io/badge/Termux-000000?style=for-the-badge&logo=terminal&logoColor=white)](https://termux.com/)
+[![GGUF](https://img.shields.io/badge/GGUF-gray?style=for-the-badge)](https://github.com/ggerganov/ggml)
 
 LLM-SMDX 是一个用 C 实现的本地推理运行时
 支持 GGUF 与 .mtmd 容器
@@ -16,6 +32,7 @@ LLM-SMDX 是一个用 C 实现的本地推理运行时
 OpenGL Vulkan OpenGL ES CUDA 为可选后端
 编译产物全部使用小写名称
 当前版本为技术预览版本 非生产级服务
+本项目一小部分代码使用了AI辅助，但是已经过人工审查
 
 ## 获取源码
 
@@ -62,11 +79,6 @@ GPU 动态库位于 `build/lib/`
 - `shaders` Vulkan compute shader
 - `prebuilt` x86_64 Linux 预编译 GPU 库
 - `build.sh` 编译脚本
-
-## 文档
-
-- 中文文档 [README-cn.md](README-cn.md)
-- English documentation [README-en.md](README-en.md)
 
 ## 联系方式
 
