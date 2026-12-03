@@ -1,7 +1,5 @@
 /* HTTP */
 
- 
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +7,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <time.h>
+#include <sys/time.h>
 #include <ctype.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -35,7 +34,6 @@ static int g_max_tokens = 512;
 static float g_def_temp = 0.7f;
 static int   g_def_topk = 40;
 static float g_def_topp = 0.9f;
- 
 
 static int *g_cache_ids = NULL;   /* g_ctx entries, allocated in main() */
 static int  g_cache_n = 0;
@@ -46,8 +44,6 @@ static long now_ms(void){
     return t.tv_sec*1000L + t.tv_nsec/1000000L;
 }
 
- 
- 
 static void json_escape(const char *s, char *out, int cap){
     size_t n = 0;
     if(cap <= 0) return;
@@ -72,7 +68,6 @@ static void json_escape(const char *s, char *out, int cap){
 
 static pthread_mutex_t g_gen_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int    g_busy = 0;
-
 
 static int  utf8_cut(const char *b, int n);
 static int  send_chunk(int fd, const char *data, int len);
@@ -116,7 +111,6 @@ static void send_busy(int fd, int stream_started){
     send_all(fd, hdr, n);
     send_all(fd, body, (int)strlen(body));
 }
-
 
 /* ---- prompt building (token level, keeps special tokens exact) ---- */
 
@@ -453,7 +447,6 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
     return gn;
 }
 
- 
 /* 我是茶壶，你有茶叶吗？ */
 
 static int send_all(int fd, const char *buf, int len){
@@ -466,19 +459,17 @@ static int send_all(int fd, const char *buf, int len){
     return 0;
 }
 
- 
-
 static int utf8_cut(const char *b, int n){
     int i = n;
-     
+
     for(int back = 0; back < 4 && i > 0; back++){
         i--;
         unsigned char ch = (unsigned char)b[i];
-        if((ch & 0x80) == 0) return i + 1;           
-        if((ch & 0xC0) == 0x80) continue;            
-         
+        if((ch & 0x80) == 0) return i + 1;
+        if((ch & 0xC0) == 0x80) continue;
+
         int need = (ch & 0xE0) == 0xC0 ? 2 : (ch & 0xF0) == 0xE0 ? 3 : (ch & 0xF8) == 0xF0 ? 4 : 1;
-        return (n - i >= need) ? i + need : i;       
+        return (n - i >= need) ? i + need : i;
     }
     return 0;
 }
@@ -758,6 +749,36 @@ static int handle_one(int fd){
         free(out);
         return 0;
     }
+
+    { const char *rr = mt_json_get_string(j, "Rr");
+      if(rr && rr[0]){
+          int m = -1;
+          if(!strcmp(rr, "4bit") || !strcmp(rr, "4")) m = 3;
+          else if(!strcmp(rr, "5bit") || !strcmp(rr, "5")) m = 2;
+          if(m < 0){
+              pthread_mutex_unlock(&g_gen_lock);
+              g_busy = 0;
+              mt_json_free(j); free(req); free(out);
+              send_error(fd, 400, "Rr must be \"4bit\" or \"5bit\"");
+              return 0;
+          }
+          mt_forward_set_q5r_mode(m);
+      } }
+
+    { const char *rf = mt_json_get_string(j, "Rrffn");
+      if(rf && rf[0]){
+          int on = -1;
+          if(!strcmp(rf, "4bit") || !strcmp(rf, "4")) on = 1;
+          else if(!strcmp(rf, "5bit") || !strcmp(rf, "5")) on = 0;
+          if(on < 0){
+              pthread_mutex_unlock(&g_gen_lock);
+              g_busy = 0;
+              mt_json_free(j); free(req); free(out);
+              send_error(fd, 400, "Rrffn must be \"4bit\" or \"5bit\"");
+              return 0;
+          }
+          mt_forward_set_rrffn(on);
+      } }
     int gn = gen_from_prompt(j, is_chat, out, 1 << 16, req_max, &pn, &why, sfd, &samp,
                              stopv, nstop, &gone, &trunc);
     pthread_mutex_unlock(&g_gen_lock);

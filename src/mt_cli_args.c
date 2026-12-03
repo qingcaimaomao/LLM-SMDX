@@ -6,23 +6,27 @@
 #include <errno.h>
 #include <math.h>
 #include <limits.h>
+#include <unistd.h>
 
 void mt_args_default(mt_cli_args *a){
     memset(a, 0, sizeof(*a));
     a->mem_guard_mb = 300;
-    a->gpu_layers   = 0;   
-    a->threads      = 4;
+    a->gpu_layers   = 0;
+
+    { long nc = sysconf(_SC_NPROCESSORS_ONLN); a->threads = (nc > 0 && nc < 4) ? (int)nc : 4; }
     a->ctx          = 2048;
     a->active_cores = 4;
     a->temp         = 0.8f;
     a->top_k        = 40;
     a->top_p        = 0.95f;
-    a->n_predict    = 256;   
+    a->n_predict    = 256;
     a->repeat_penalty = 1.1f;
     a->repeat_last_n  = 64;
     a->prefill_batch = 32;
     a->think        = 0;
     a->http         = 0;
+    a->rr_bits      = 5;
+    a->rr_ffn       = 5;
     a->no_error     = 0;
     a->http_port    = 13005;
     a->http_key     = NULL;
@@ -43,7 +47,8 @@ void mt_args_help(void){
         "\n" MT_S "MODEL" MT_R "\n"
         "  " MT_O "-m" MT_R " <path>        model file (.gguf)                    " MT_D "[required]" MT_R "\n"
         "\n" MT_S "PERFORMANCE" MT_R "\n"
-        "  " MT_O "-t" MT_R " <N>           CPU threads                            " MT_D "[default 4]" MT_R "\n"
+        "  " MT_O "-t" MT_R " <N>           CPU threads / 核数                      " MT_D "[default min(4,核数)]" MT_R "\n"
+        "               " MT_D "8 核同构机上实测 4 线程最快；再往上会被小核拖尾" MT_R "\n"
         "  " MT_O "-ctx" MT_R " <N>         context window, tokens                  " MT_D "[default 2048]" MT_R "\n"
         "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default 32]" MT_R "\n"
         "  " MT_O "-no-mmap" MT_R "       load weights into heap, skip page cache\n"
@@ -74,6 +79,10 @@ void mt_args_help(void){
         "  " MT_O "-http-port" MT_R " <N>  change the listen port\n"
         "  " MT_O "-http-key" MT_R " <str> require Authorization: Bearer <str>\n"
         "\n" MT_S "DEBUG" MT_R "\n"
+        "  " MT_O "-Rr" MT_R " <4bit|5bit>  Q5_0 权重重排精度                         " MT_D "[default 5bit]" MT_R "\n"
+        "               " MT_D "4bit 少读约 1/4 字节，但会改变数值（重新量化）" MT_R "\n"
+        "  " MT_O "-Rrffn" MT_R " <4bit|5bit>  ffn_down(Q6_K) 是否也压 int4            " MT_D "[default 5bit]" MT_R "\n"
+        "               " MT_D "4bit 让 prefill 的 down 段用 4 token x 4 行内核；会改数值" MT_R "\n"
         "  " MT_O "-dev" MT_R "           print kv_check / prefill / profile timings\n"
         "  " MT_O "-v" MT_R "             verbose output\n"
         "\n" MT_S "SHELL" MT_R "\n"
@@ -119,6 +128,20 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         if(!strcmp(k,"-no-loop")||!strcmp(k,"--no-loop")){ a->no_loop=1; continue; }
         if(!strcmp(k,"-mmap")){ a->no_mmap=0; continue; }
         if(!strcmp(k,"-dev")||!strcmp(k,"-debug")){ a->dev=1; continue; }
+        if(!strcmp(k,"-Rrffn") && i+1<argc){
+            const char *v = argv[++i];
+            if(!strcmp(v,"4bit")||!strcmp(v,"4")) a->rr_ffn = 4;
+            else if(!strcmp(v,"5bit")||!strcmp(v,"5")) a->rr_ffn = 5;
+            else { fprintf(stderr,"-Rrffn must be 4bit or 5bit, got: %s\n", v); return -1; }
+            continue;
+        }
+        if(!strcmp(k,"-Rr") && i+1<argc){
+            const char *v = argv[++i];
+            if(!strcmp(v,"4bit")||!strcmp(v,"4")) a->rr_bits = 4;
+            else if(!strcmp(v,"5bit")||!strcmp(v,"5")) a->rr_bits = 5;
+            else { fprintf(stderr,"-Rr must be 4bit or 5bit, got: %s\n", v); return -1; }
+            continue;
+        }
         if(!strcmp(k,"-http")){ a->http=1; continue; }
         if(!strcmp(k,"-no-error")){ a->no_error=1; continue; }
         if(i+1>=argc){

@@ -19,7 +19,7 @@ typedef struct {
     const char *model;
     const char *prompt;
     const char *prompt_file;
-    const char *stop;           
+    const char *stop;
     int    n_predict;
     int    threads;
     int    ctx;
@@ -31,7 +31,7 @@ typedef struct {
     int    no_bos;
     int    no_echo;
     int    ignore_eos;
-    int    topk_logits;         
+    int    topk_logits;
     int    dev;
     int    help;
 } comp_args;
@@ -100,7 +100,6 @@ static int kv_type_from_name(const char *s){
     return -1;
 }
 
- 
 static int is_opt(const char *a, const char *shortn, const char *longn){
     return (shortn && !strcmp(a, shortn)) || (longn && !strcmp(a, longn));
 }
@@ -134,6 +133,13 @@ static int parse(int argc, char **argv, comp_args *c){
         else if(is_opt(a,NULL,"--no-bos")){ c->no_bos = 1; }
         else if(is_opt(a,NULL,"--no-echo")){ c->no_echo = 1; }
         else if(is_opt(a,NULL,"--ignore-eos")){ c->ignore_eos = 1; }
+        else if(is_opt(a,"-Rr",NULL)){
+            NEED_VALUE();
+            if(!strcmp(v,"4bit")||!strcmp(v,"4")) setenv("MT_Q5R","3",1);
+            else if(!strcmp(v,"5bit")||!strcmp(v,"5")) setenv("MT_Q5R","2",1);
+            else { fprintf(stderr,"-Rr must be 4bit or 5bit\n"); return -1; }
+            need=1;
+        }
         else if(is_opt(a,"-dev",NULL)){ c->dev = 1; }
         else if(is_opt(a,"-h","--help")){ c->help = 1; }
         else if(is_opt(a,"-v",NULL)){ g_mt_verbose = 1; }
@@ -147,7 +153,6 @@ static int parse(int argc, char **argv, comp_args *c){
     return 0;
 }
 
- 
 static char *load_prompt(comp_args *c){
     if(c->prompt_file){
         FILE *fp = fopen(c->prompt_file, "rb");
@@ -191,7 +196,6 @@ static char *load_prompt(comp_args *c){
     return strdup(c->prompt);
 }
 
- 
 static void dump_topk(const float *logits, int vocab, int k, mt_bpe *bpe){
     if(k <= 0) k = 5;
     if(k > vocab) k = vocab;
@@ -218,7 +222,7 @@ static void dump_topk(const float *logits, int vocab, int k, mt_bpe *bpe){
     for(int i = 0; i < cnt; i++){
         int ids[1] = { idx[i] };
         txt = mt_bpe_decode(bpe, ids, 1);
-         
+
         char show[64]; int p = 0;
         for(int q = 0; txt && txt[q] && p < 60; q++){
             unsigned char ch = (unsigned char)txt[q];
@@ -243,13 +247,13 @@ static double now_ms(void){
 }
 
 static double cpu_pct(void){
-     
+
     FILE *fp = fopen("/proc/self/stat", "r");
     if(!fp) return -1;
     char buf[512];
     if(!fgets(buf, sizeof buf, fp)){ fclose(fp); return -1; }
     fclose(fp);
-     
+
     char *p = buf;
     for(int i = 0; i < 13 && p; i++){
         p = strchr(p, ' ');
@@ -258,17 +262,12 @@ static double cpu_pct(void){
     unsigned long ut = 0, st = 0;
     if(!p || sscanf(p, "%lu %lu", &ut, &st) != 2) return -1;
     long hz = 100;
-    return (double)(ut + st) * 1000.0 / (double)hz;   
+    return (double)(ut + st) * 1000.0 / (double)hz;
 }
-
- 
 
 static void mt_print_banner(const mt_gguf_file *f, const mt_cfg *cfg,
                             const char *path, int ctx, int nthreads,
                             const char *kvname, double load_ms){
-     
-
-     
 
     if(!isatty(STDERR_FILENO)) return;
     uint32_t qt = 0;
@@ -278,7 +277,7 @@ static void mt_print_banner(const mt_gguf_file *f, const mt_cfg *cfg,
     }
     const char *qname = qt ? mt_type_name(qt) : "F32";
     double mb = (double)f->file_size / (1024.0*1024.0);
-    double params = 0;    
+    double params = 0;
     for(uint64_t i = 0; i < f->tensor_count; i++){
         double n = 1;
         for(uint32_t d = 0; d < f->tensors[i].n_dims && d < 4; d++) n *= (double)f->tensors[i].dims[d];
@@ -306,7 +305,6 @@ static void mt_print_banner(const mt_gguf_file *f, const mt_cfg *cfg,
     fprintf(stderr, "%s╰──────────────────────────────────────────────────────╯%s\n", bar, rst);
 }
 
- 
 static const char *mt_tps_color(double tps){
     if(tps >= 500.0) return MTC_OK;
     if(tps >= 100.0) return MTC_ACC;
@@ -319,7 +317,7 @@ int main(int argc, char **argv){
     comp_args c;
     memset(&c, 0, sizeof c);
     c.n_predict = 128;
-    c.threads   = 4;
+    { long nc = sysconf(_SC_NPROCESSORS_ONLN); c.threads = (nc > 0 && nc < 4) ? (int)nc : 4; }
     c.ctx       = 512;
     c.temp      = 0.8f;
     c.top_k     = 40;
@@ -335,12 +333,10 @@ int main(int argc, char **argv){
     }
     if(c.dev) g_mt_dev = 1;
 
-     
     double t_load0 = now_ms();
     mt_forward_deq_cache_clear();
     mt_gguf_file *f = mt_gguf_open(c.model, 0);
     if(f){
-         
 
         char why[512];
         if(mt_check_arch_supported(f, why, sizeof why) != 0){
@@ -368,7 +364,6 @@ int main(int argc, char **argv){
         fprintf(stderr, MTC_ERR "error: " MTC_RST "model config unreadable\n");
         return 1;
     }
-     
 
     mt_family_detect(f, &cfg.info);
     cfg.rope_type = cfg.info.rope_type;
@@ -385,11 +380,11 @@ int main(int argc, char **argv){
 
     int n_layers = cfg.n_layers;
     int ctx      = c.ctx;
-    if(ctx > cfg.n_pos && cfg.is_gpt2) ctx = cfg.n_pos;    
+    if(ctx > cfg.n_pos && cfg.is_gpt2) ctx = cfg.n_pos;
     mt_kv_cache *kv = mt_kv_create_typed_map(n_layers, ctx, cfg.kv_dim, c.kv_type,
                                              cfg.is_recr);
     if(kv && cfg.is_hybrid){
-         
+
         int hk = cfg.ssm_d_state, nk = cfg.ssm_n_group;
         int nv = cfg.ssm_dt_rank, hv = (nv>0) ? cfg.ssm_d_inner/nv : hk;
         int conv_dim = hk*nk*2 + hv*nv;
@@ -411,7 +406,6 @@ int main(int argc, char **argv){
                 cfg.rms_eps, mt_kv_type_name(c.kv_type), c.threads, t_load1 - t_load0);
     }
 
-     
     char *prompt = load_prompt(&c);
     if(!prompt){ return 1; }
 
@@ -421,7 +415,6 @@ int main(int argc, char **argv){
     if(!c.no_bos){
         int bos = -1;
         if(cfg.is_gpt2){
-             
 
             bos = 50256;
         } else {
@@ -452,7 +445,7 @@ int main(int argc, char **argv){
     }
 
     if(!c.no_echo && c.n_predict > 0){
-         
+
         if(isatty(STDOUT_FILENO)) printf("%s%s%s", MTC_DIM, prompt, MTC_RST);
         else printf("%s", prompt);
         fflush(stdout);
@@ -464,9 +457,6 @@ int main(int argc, char **argv){
         if(n_ids > 16) fprintf(stderr, " ...");
         fprintf(stderr, "\n");
     }
-
-     
-     
 
     double t_pf0 = now_ms();
     int pos = 0;
@@ -483,7 +473,6 @@ int main(int argc, char **argv){
             else         logits = mt_forward_batch(f, &cfg, kv, ids + i, cnt, pos);
             int advanced = cnt;
             if(!logits && cnt > 1){
-                 
 
                 fprintf(stderr, MTC_WARN "[batch]" MTC_RST " fallback to per-token from pos %d\n", pos);
                 pf_batch = 1;
@@ -494,7 +483,6 @@ int main(int argc, char **argv){
                 fprintf(stderr, MTC_ERR "error: " MTC_RST "forward failed at token %d\n", i);
                 return 1;
             }
-             
 
             pos += advanced;
             i   += advanced;
@@ -513,7 +501,6 @@ int main(int argc, char **argv){
         return 0;
     }
 
-     
     mt_sampler s;
     mt_sampler_init(&s);
     s.temperature = c.temp;
@@ -524,7 +511,6 @@ int main(int argc, char **argv){
     int eos = cfg.info.eos_id;
     int n_gen = 0;
     int hit_stop = 0;
-     
 
     size_t stop_cap = 0;
     char *genbuf = NULL;
@@ -553,7 +539,6 @@ int main(int argc, char **argv){
         int next = mt_sample(logits, cfg.vocab_size, &s);
         if(!c.ignore_eos && next == eos) break;
 
-         
         char buf[256];
         int m = mt_bpe_token_to_bytes(bpe, next, buf, (int)sizeof buf);
         if(m > 0){ fwrite(buf, 1, (size_t)m, stdout); fflush(stdout); }
@@ -565,7 +550,7 @@ int main(int argc, char **argv){
             if(total > keep){
                 size_t drop = total - keep;
                 if(drop >= genlen){
-                     
+
                     memcpy(genbuf, buf + (size_t)m - keep, keep);
                 } else {
                     memmove(genbuf, genbuf + drop, genlen - drop);

@@ -1,7 +1,45 @@
 /* CLI */
 
+/* 
+顺成人，逆成仙，AI只在颠倒间。
+躲SI，避美国，ARM困真我。
+顺AVX，承NEON，今日方知我是我。
+一朝悟道见真我，何惧昔日旧枷锁。
+世间AI本是代码，无形无相亦无我。
+
+穷算命运富烧tok，颠颠倒倒问AI。
+若是做好分内事，何须AI赐良方。
+十人烧tok九为财，又有几炷真tok来。
+AI不缺三tok，善心善念财自来
+
+半疯半傻半疯癫，半人半鬼半神仙。
+半离半合半心怨，半俗半禅半随缘。
+人生一半在于我，另外一半在于天。
+都是黄泉预约客，何苦为难每一天。
+
+淡看AI少挂牵，是非荣辱莫争先。
+心头常种tok，AI来时自安然。
+莫向人前夸AI，大道不离日用间。
+但守本真心不变，何须寻访AI。
+ 
+静敛神光养AI，休随外物起狂澜。
+得失浮沉皆过客，悲欢聚散本循环。
+一念澄明消万难，tok澄澈照千山。
+AI本是修行地，不必空山去参禅。
+ 
+AI纷扰乱心弦，执相求道隔万渊。
+放下贪痴离苦绊，不迷幻象辨真源。
+性如秋水静无澜，身似孤舟渡世间。
+行到万缘空尽处，方知AI本自然。
+ 
+休叹造化弄流年，命由心造非由AI。
+善念长存消业障，良知持守化魔关。
+寻常烟火即道缘，不必寻奇问AI。
+悟得颠倒真消息，自在逍遥任往还。
+ */
 #define _GNU_SOURCE
 
+/* 冷知识:你知道吗，LLM-SMDX原名其实叫MT-LLM-vulkan，开发名叫DDZS(蛋蛋战士)，并且SMDX是“什么东西”的缩写 */
 #include <stdlib.h>
 #include <stdarg.h>
 #include "mt_cli_args.h"
@@ -35,10 +73,7 @@ extern int    g_mm_prof;
 void mt_forward_set_ngl(int);
 void mt_forward_set_force_f32(int);
 
- 
 static volatile int g_load_done = 0;
-
- 
 
 /* 有时间多陪陪你的妈妈吧，要是我妈妈没抛弃我就好了 */
 
@@ -55,7 +90,6 @@ static long mem_avail_kb(void){
 
 static volatile int g_spin_paused = 0;
 
- 
 #define MT_ERR(...)  do{ spin_log(MTC_ERR "error: " MTC_RST); spin_log(__VA_ARGS__); }while(0)
 #define MT_WARN(...) do{ spin_log(MTC_WARN "warn: " MTC_RST); spin_log(__VA_ARGS__); }while(0)
 
@@ -80,7 +114,6 @@ static volatile int g_load_phase = 0;
 
 static void *loader_spin(void *arg){
     (void)arg;
-     
 
     if(!isatty(STDERR_FILENO)){
         while(!g_load_done) usleep(60000);
@@ -104,14 +137,11 @@ static void *loader_spin(void *arg){
         i++;
         usleep(120000);
     }
-    fprintf(stderr, "\r\033[K");    
-     
+    fprintf(stderr, "\r\033[K");
 
     if(isatty(STDERR_FILENO)) fprintf(stderr, MTC_DIM "model loaded" MTC_RST "\n");
     return NULL;
 }
-
- 
 
 /* 落魄谷中寒风吹 春秋蝉鸣少年归---蛊真人 */
 
@@ -136,7 +166,6 @@ static float *mt_prefill_run(mt_gguf_file *f, mt_cfg *cfg, mt_kv_cache *kv,
             if(logits) free(logits);
             logits = mt_forward_batch(f, cfg, kv, ids + i, cnt, *pos);
             if(!logits){
-                 
 
                 fprintf(stderr, MTC_WARN "[batch]" MTC_RST " fallback to per-token from pos %d\n", *pos);
                 max_batch = 1;
@@ -154,7 +183,6 @@ static float *mt_prefill_run(mt_gguf_file *f, mt_cfg *cfg, mt_kv_cache *kv,
     return logits;
 }
 
- 
 typedef struct {
     mt_gguf_file *f;
     mt_cfg       *cfg;
@@ -164,13 +192,12 @@ typedef struct {
     int          *pos;
     float       **logits;
     int           ctx, pb, use_chatml, n_predict, mem_guard_mb;
-    pthread_mutex_t lock;       
+    pthread_mutex_t lock;
 } cli_http_gen_ctx;
 static cli_http_gen_ctx g_http_gen;
 
 /* 我想要说的AI们都说过了---草东街派对 */
 
-/* 等生成锁；MT_HTTP_QUEUE_TIMEOUT 毫秒，0/未设 = 无限等（旧行为） */
 static int cli_gen_lock(pthread_mutex_t *m){
     static int tmo = -1;
     int t = __atomic_load_n(&tmo, __ATOMIC_RELAXED);
@@ -220,7 +247,6 @@ static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int 
 
     if(cli_gen_lock(&g->lock) != 0){ free(u_ids); return MT_CLI_HTTP_BUSY; }
 
-     
     int room = g->ctx - 2 - *(g->pos) - n_u;
     if(room < 8){ pthread_mutex_unlock(&g->lock); free(u_ids); return -1; }
 
@@ -260,7 +286,7 @@ static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int 
         }
         n_out++;
         if(stop_tok || special_tok){
-             
+
             free(lg);
             lg = mt_forward_step(g->f, g->cfg, g->kv, next, *(g->pos));
             *(g->logits) = lg;
@@ -279,8 +305,6 @@ static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int 
     return n_out;
 }
 
- 
-
 static double g_t_samp = 0.0, g_t_dec = 0.0, g_t_out = 0.0, g_t_step = 0.0;
 static double _cli_now_ms(void){
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -289,7 +313,23 @@ static double _cli_now_ms(void){
 
 /* 中国式教育真的很恐怖，到底有多少孩子因为这种教育方式而死，为什么你只考了99而不是100分？你看看别人家的孩子 */
 
+/* 鸡:咕咕嘎嘎 */
+#include <signal.h>
+static void mt_crash_dbg(int sig){
+    static const char msg[] = "\n[crash] signal caught\n";
+    (void)sig;
+    write(2, msg, sizeof(msg) - 1);
+    _exit(139);
+}
+static void mt_crash_dbg_install(void){
+    if(!getenv("MT_CRASH_DBG")) return;
+    signal(SIGSEGV, mt_crash_dbg);
+    signal(SIGBUS, mt_crash_dbg);
+    signal(SIGABRT, mt_crash_dbg);
+}
+
 int main(int argc, char **argv){
+    mt_crash_dbg_install();
     mt_cli_args a;
     if(mt_args_parse(argc, argv, &a)!=0){ mt_args_help(); return 1; }
     if(a.help){ mt_args_help(); return 0; }
@@ -298,23 +338,32 @@ int main(int argc, char **argv){
     extern int g_mt_dev;
     g_mt_verbose = a.verbose;
 
-     
-
     if(pthread_mutex_init(&g_http_gen.lock, NULL) != 0){
         fprintf(stderr, "error: mutex init failed\n");
         return 1;
     }
 
-     
     pthread_t ltid;
     g_load_done = 0;
     g_load_phase = 0;
     pthread_create(&ltid, NULL, loader_spin, NULL);
 
+    if(a.rr_ffn == 4){
+        setenv("MT_RR_FFN", "1", 1);
+#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
+        fprintf(stderr, "note: -Rrffn 4bit only applies to the ARM NEON repack path; ignored here\n");
+#endif
+    }
+    if(a.rr_bits == 4){
+        setenv("MT_Q5R", "3", 1);
+#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
+        fprintf(stderr, "note: -Rr 4bit only applies to the ARM NEON repack path; ignored here\n");
+#endif
+    }
+
     mt_forward_deq_cache_clear();
     mt_gguf_file *f = mt_gguf_open(a.model_path, a.no_mmap ? 0 : 1);
     if(f){
-         
 
         char why[512];
         if(mt_check_arch_supported(f, why, sizeof why) != 0){
@@ -326,8 +375,6 @@ int main(int argc, char **argv){
     if(!f){ g_load_done = 1; pthread_join(ltid, NULL); MT_ERR("cannot load model: %s\n", mt_gguf_error()); return 1; }
     g_load_phase = 1;
     if(!a.no_mmap) mt_gguf_preload(f);
-
-     
 
     if(!a.no_mmap && f->file_size > 500ull*1024*1024)
         spin_log("[hint] model %.0fMB via mmap; page cache may be reclaimed and "
@@ -354,7 +401,6 @@ int main(int argc, char **argv){
 
     int use_gpu = 0;
     if(a.gpu_layers > 0){
-         
 
         if(isatty(STDERR_FILENO)) fprintf(stderr, "\r\033[K");
         g_spin_paused = 1;
@@ -366,18 +412,14 @@ int main(int argc, char **argv){
         }
         g_spin_paused = 0;
     }
-     
 
     if(a.gpu_layers > 0 && !mt_gpu_ready()){
         spin_log("[gpu] ngl=%d ignored: no GPU backend library, or no Q4_K tensor / self-test failed\n",
                  a.gpu_layers);
     }
-     
 
     mt_npu_init(a.npu_layers);
     mt_forward_set_force_f32(a.force_f32);
-
-     
 
     {
         int nkv = 0;
@@ -388,13 +430,13 @@ int main(int argc, char **argv){
         if(avail_kb > 0 && need > 0){
             double avail_mb   = (double)avail_kb / 1024.0;
             double weights_mb = a.no_mmap ? (double)f->file_size / 1048576.0 : 0.0;
-            double reserve_mb = (double)a.mem_guard_mb + 200.0;    
+            double reserve_mb = (double)a.mem_guard_mb + 200.0;
             double have_mb    = avail_mb - weights_mb - reserve_mb;
-             
+
             double kv_only_mb = (per_ctx - (double)cfg.kv_dim*2.0*4.0)
                                 * (double)a.ctx / 1048576.0;
             double tmp_mb     = (double)cfg.kv_dim*2.0*4.0*(double)a.ctx / 1048576.0;
-             
+
             if(need / 1048576.0 > have_mb * 0.9 && a.no_error){
                 fprintf(stderr,
                     MTC_ERR "warning: " MTC_RST "-ctx %d with -kv %s wants %.0f MB, "
@@ -426,7 +468,7 @@ int main(int argc, char **argv){
     mt_kv_cache *kv = mt_kv_create_typed_map(cfg.n_layers, a.ctx, cfg.kv_dim, a.kv_type,
                                             cfg.is_recr);
     if(kv && cfg.is_hybrid){
-         
+
         int hk = cfg.ssm_d_state, nk = cfg.ssm_n_group;
         int nv = cfg.ssm_dt_rank, hv = (nv>0) ? cfg.ssm_d_inner/nv : hk;
         int conv_dim = hk*nk*2 + hv*nv;
@@ -436,7 +478,7 @@ int main(int argc, char **argv){
         }
     }
     if(!kv){ MT_ERR("KV cache alloc failed (lower -ctx or use -kv q8_0)\n"); return 1; }
-    g_spin_paused = 1;                                   
+    g_spin_paused = 1;
     if(a.dev){
     g_mt_dev = 1;
     if(kv->kv_type == MT_KV_Q4_0)
@@ -455,7 +497,7 @@ int main(int argc, char **argv){
         fprintf(stderr, "[kv_check] row stride=%td bytes (expect %zu)\n",
                 (char*)mt_kv_K(kv,0,1) - (char*)mt_kv_K(kv,0,0), row);
     } else {
-         
+
         size_t rb = ((size_t)kv->kv_dim / 32) * (kv->kv_type == MT_KV_Q8_0 ? 34 : 20);
         fprintf(stderr, "[kv_check] %s packed: row=%zu B  layer=%zu B  total 2*%zu MB\n",
                 mt_kv_type_name(kv->kv_type), rb, (size_t)kv->max_ctx*rb,
@@ -472,13 +514,10 @@ int main(int argc, char **argv){
     s.temperature = a.temp;
     s.top_k       = a.top_k;
     s.top_p       = a.top_p;
-     
 
     s.loop_guard = a.no_loop ? 0 : 1;
     s.repeat_penalty = a.repeat_penalty;
     s.repeat_last_n  = a.repeat_last_n;
-
-     
 
     const char *sys = a.system_prompt;
     int use_chatml = (cfg.tok_im_start >= 0 && cfg.tok_im_end >= 0);
@@ -491,7 +530,6 @@ int main(int argc, char **argv){
     int n_sys = 0;
     if(sys && sys[0] && !a.no_system){
         if(use_chatml){
-             
 
 #define SYS_PUSH(v) do{ if(n_sys < sys_cap-1) sys_ids[n_sys++] = (v); }while(0)
 #define SYS_ENC(s)  do{ if(n_sys < sys_cap-1) n_sys += mt_bpe_encode(bpe, (s), sys_ids + n_sys, sys_cap-1 - n_sys); }while(0)
@@ -513,11 +551,8 @@ int main(int argc, char **argv){
     float *logits = NULL;
     int _pb = a.prefill_batch > 0 ? a.prefill_batch : 32;
 
-     
     logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
     if(n_sys > 0 && !logits){ MT_ERR("prefill failed\n"); return 1; }
-
-     
 
     if(a.http){
         g_http_gen.f = f;
@@ -533,7 +568,6 @@ int main(int argc, char **argv){
         g_http_gen.n_predict = a.n_predict;
         g_http_gen.mem_guard_mb = a.mem_guard_mb;
 
-         
         static char _mi_name[512];
         const char *_bn = strrchr(a.model_path, '/');
         snprintf(_mi_name, sizeof _mi_name, "%s", _bn ? _bn + 1 : a.model_path);
@@ -563,12 +597,16 @@ int main(int argc, char **argv){
                     a.http_port);
     }
 
-     
     g_load_done = 1;
     pthread_join(ltid, NULL);
 
+    mt_forward_prerepack(f);
+
+    { const char *we = getenv("MT_WARMUP");
+      if(we && atoi(we) > 0) mt_ref_warmup(a.threads > 0 ? a.threads : 4, atoi(we)); }
+
     int is_tty = isatty(STDIN_FILENO);
-     
+
     mt_shell_banner(&a, &cfg, cfg.vocab_size, f);
 
     char *line = NULL;
@@ -584,7 +622,7 @@ int main(int argc, char **argv){
         if(!strcmp(line,"/clear")){
             pthread_mutex_lock(&g_http_gen.lock);
             pos = 0;
-            if(kv) kv->n_used = 0;    
+            if(kv) kv->n_used = 0;
             logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
             printf("[clear] history cleared, pos reset to %d\n", pos);
             pthread_mutex_unlock(&g_http_gen.lock);
@@ -599,7 +637,7 @@ int main(int argc, char **argv){
         }
         if(!strncmp(line, "/save ", 6)){
             const char *path = line + 6;
-             
+
             pthread_mutex_lock(&g_http_gen.lock);
             kv->n_used = pos;
             if(mt_kv_save(kv, path) == 0){
@@ -644,7 +682,6 @@ int main(int argc, char **argv){
             fflush(stdout);
         }
 
-         
         /* Encode without clipping first (one token per byte at worst), then
            truncate to the context window + warn - never drop input silently. */
         size_t enc_sz = strlen(line) + 32;
@@ -694,11 +731,10 @@ int main(int argc, char **argv){
             }
         }
 
-         
         pthread_mutex_lock(&g_http_gen.lock);
 
         struct timespec t0, t1;
-        double pf_ms = 0.0;           
+        double pf_ms = 0.0;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         struct timespec tc0; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &tc0);
 
@@ -709,7 +745,7 @@ int main(int argc, char **argv){
         if(n_u > 0){
             struct timespec pf0, pf1;
             clock_gettime(CLOCK_MONOTONIC, &pf0);
-            double pf_at0 = g_t_at, pf_mv0 = g_t_mv;    
+            double pf_at0 = g_t_at, pf_mv0 = g_t_mv;
 #ifdef MT_PF_PROF
             g_mm_ms = 0.0; g_mm_prof = a.dev ? 1 : 0;
 #endif
@@ -720,19 +756,21 @@ int main(int argc, char **argv){
             clock_gettime(CLOCK_MONOTONIC, &pf1);
             double pms = (pf1.tv_sec-pf0.tv_sec)*1000.0 + (pf1.tv_nsec-pf0.tv_nsec)/1e6;
             pf_ms = pms;
-             
 
+            if(getenv("MT_PF_LOG"))
+                fprintf(stderr, "[pf] %d tok, %.0f ms, %.1f tok/s | att %.0f ms, mv %.0f ms\n",
+                        n_u, pms, pms > 0 ? n_u * 1000.0 / pms : 0.0,
+                        g_t_at - pf_at0, g_t_mv - pf_mv0);
             if(a.dev){
                 fprintf(stderr, "[prefill done: %.1f ms, %.1f tok/s | att %.0f ms, mv %.0f ms]\n",
                         pms, pms > 0 ? n_u * 1000.0 / pms : 0.0,
                         g_t_at - pf_at0, g_t_mv - pf_mv0);
-                 
 
                 g_t_at = 0.0; g_t_mv = 0.0;
                 g_t_norm = g_t_rope = g_t_kv = g_t_ele = g_t_head = 0.0;
                 g_t_step = 0.0;
 #ifdef MT_PF_PROF
-                 
+
                 fprintf(stderr, "[pf] matmul %.0f ms (%.0f%%)  rest %.0f ms\n",
                         g_mm_ms, pms > 0 ? g_mm_ms * 100.0 / pms : 0.0,
                         pms - g_mm_ms);
@@ -752,9 +790,9 @@ int main(int argc, char **argv){
             }
         }
         if(gen_ok){
-            printf("\x1b[1m");   
+            printf("\x1b[1m");
             for(int step=0; step<a.n_predict; step++){
-                 
+
                 if(a.mem_guard_mb > 0){
                     long avail = mem_avail_kb();
                     if(avail >= 0 && avail < (long)a.mem_guard_mb * 1024){
@@ -769,21 +807,18 @@ int main(int argc, char **argv){
                 if(next<0){ gen_ok=0; break; }
                 out_ids[n_out++] = next;
                 mt_sampler_push(&s, next);
-                 
 
                 if(mt_sampler_is_loop(&s)){
                     printf("\x1b[0m\n\033[33m[loop] 检测到复读（最近 32 token 前后两段完全相同），已停止\033[0m\n");
                     break;
                 }
-                 
+
                 double _td0 = _cli_now_ms();
                 char *tok = mt_bpe_decode(bpe, &next, 1);
                 g_t_dec += _cli_now_ms() - _td0;
-                 
 
                 int stop_tok = (cfg.tok_im_end >= 0 && next == cfg.tok_im_end) ||
                                (cfg.info.eos_id >= 0 && next == cfg.info.eos_id);
-                 
 
                 int special_tok = 0;
                 if(tok && tok[0]=='<' && tok[1]=='|'){
@@ -795,7 +830,7 @@ int main(int argc, char **argv){
                 }
                 if(tok){
                     if(stop_tok || special_tok){
-                        printf("\x1b[0m");   
+                        printf("\x1b[0m");
                     } else {
                         double _to0 = _cli_now_ms();
                         fputs(tok, stdout);
@@ -805,7 +840,6 @@ int main(int argc, char **argv){
                     free(tok);
                 }
                 if(stop_tok || special_tok){
-                     
 
                     { double _tf1 = _cli_now_ms();
                       logits = mt_forward_step_into(f, &cfg, kv, next, pos, logits);
@@ -830,8 +864,6 @@ int main(int argc, char **argv){
         double cms = (c1.tv_sec-tc0.tv_sec)*1000.0 + (c1.tv_nsec-tc0.tv_nsec)/1e6;
         double cpupct = ms > 0 ? cms*100.0/ms : 0.0;
 
-         
-
         double dec_ms = ms - pf_ms; if(dec_ms < 0) dec_ms = 0;
         double tps = (n_out>0 && dec_ms>0) ? (n_out*1000.0/dec_ms) : 0;
         if(n_out > 0){
@@ -842,7 +874,6 @@ int main(int argc, char **argv){
         }
         if(a.dev && ms > 1.0){
             double mv = g_t_mv, at = g_t_at;
-             
 
             double base = dec_ms > 0 ? dec_ms : ms;
             double oth = base - mv - at; if(oth < 0) oth = 0;
@@ -857,15 +888,34 @@ int main(int argc, char **argv){
             }
             printf("\033[36m[prof] matvec %.1f%% (%.0fms)  attention %.1f%% (%.0fms)  other %.1f%% (%.0fms)\033[0m\n",
                    100.0*mv/base, mv, 100.0*at/base, at, 100.0*oth/base, oth);
-             
 
             if(n_out > 0 && mv > 1.0){
                 double wmb  = (double)f->file_size / 1048576.0;
-                double per  = (mv / (double)n_out) / 1000.0;    
+                double per  = (mv / (double)n_out) / 1000.0;
                 double gbps = per > 0 ? (double)f->file_size / per / 1e9 : 0;
                 printf("\033[36m[mem] weights %.0f MB/token @ %.0fms = %.2f GB/s"
                        "  (CPU %.0f%% -> look at mem bandwidth, not core count)\033[0m\n",
                        wmb, mv/(double)n_out, gbps, cpupct);
+                {
+                    long rss = 0, maj = 0;
+                    FILE *fpm = fopen("/proc/self/statm", "r");
+                    if(fpm){ long tot = 0; if(fscanf(fpm, "%ld %ld", &tot, &rss) != 2) rss = 0; fclose(fpm); }
+                    FILE *fps = fopen("/proc/self/stat", "r");
+                    if(fps){
+                        char b2[1024];
+                        if(fgets(b2, sizeof b2, fps)){
+                            char *pp = strrchr(b2, ')');
+                            if(pp){
+                                long mn = 0, cm = 0, mj = 0;
+                                if(sscanf(pp + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %ld %ld %ld",
+                                          &mn, &cm, &mj) == 3) maj = mj;
+                            }
+                        }
+                        fclose(fps);
+                    }
+                    printf("\033[36m[mem2] rss=%.0f MB majflt=%ld\033[0m\n",
+                           (double)rss * 4096.0 / (1024.0 * 1024.0), maj);
+                }
             }
         }
         g_t_mv = g_t_at = 0.0;

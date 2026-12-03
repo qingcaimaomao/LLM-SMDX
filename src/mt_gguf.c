@@ -35,7 +35,6 @@ static uint64_t align_up(uint64_t v,uint64_t a){return (v+a-1)&~(a-1);}
 static char *read_str(const uint8_t *buf,uint64_t len,uint64_t *pos){
     if(*pos>len||len-*pos<8)return NULL;
     uint64_t n=rd_u64(buf+*pos);*pos+=8;
-     
 
     if(n>len-*pos)return NULL;
     char *s=malloc(n+1); if(!s)return NULL;
@@ -48,7 +47,6 @@ static int read_val_impl(const uint8_t *buf,uint64_t len,uint64_t *pos,uint32_t 
     if(depth > 64) return -1;
     if(!out) return -1;
     *out = NULL;
-     
 
     #define MT_NEED(k) do{ if(*pos>=len || len-*pos<(uint64_t)(k)) return -1; }while(0)
     switch(type){
@@ -103,12 +101,11 @@ static int read_val(const uint8_t *buf,uint64_t len,uint64_t *pos,uint32_t type,
     return read_val_impl(buf,len,pos,type,out,0);
 }
 
- 
 mt_gguf_file *mt_mtmd_open(const char *path, int prefer_mmap);
 
 static uint64_t mt_tensor_bytes(const mt_gguf_tensor_info *ti);
 
-static int mt_build_name_idx(mt_gguf_file *f);    
+static int mt_build_name_idx(mt_gguf_file *f);
 
 mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
     g_gguf_err[0] = 0;
@@ -143,7 +140,6 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
     if(!base){
         base=malloc(file_size);
         if(!base){
-             
 
             void *m=mmap(NULL,file_size,PROT_READ,MAP_SHARED,fd,0);
             if(m==MAP_FAILED){
@@ -153,7 +149,6 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
             base=m;mmap_ok=1;
             madvise(m,file_size,MADV_SEQUENTIAL);
         }else{
-             
 
             size_t got=0;
             while(got<file_size){
@@ -174,7 +169,6 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
     f->map_base=base;f->map_len=file_size;
 
     if(mt_gguf_parse_header(base, file_size, f) != 0) goto fail;
-     
 
     mt_build_name_idx(f);
     f->data_base=base+f->data_section_offset;
@@ -185,8 +179,6 @@ fail:
         gguf_set_err("'%s' is not a valid GGUF file (corrupt or truncated)", path);
     mt_gguf_close(f); return NULL;
 }
-
- 
 
 int mt_gguf_validate_tensor_layout(mt_gguf_file *f);
 
@@ -245,8 +237,6 @@ int mt_gguf_parse_header(const uint8_t *base, uint64_t file_size, mt_gguf_file *
     return 0;
 }
 
- 
-
 static void free_kv_value(uint32_t type, void *v){
     if(!v) return;
     if(type == MT_GGUF_TYPE_ARRAY){
@@ -261,16 +251,17 @@ static void free_kv_value(uint32_t type, void *v){
 }
 
 void mt_gguf_close(mt_gguf_file *f){
-    if(!f)return;                        
+    if(!f)return;
     if(f->meta_buf){ free(f->meta_buf); f->meta_buf = NULL; }
     if(f->tensors){
         for(uint64_t i = 0; i < f->tensor_count; i++){
             if(f->tensors[i].q4_cache){ free(f->tensors[i].q4_cache); f->tensors[i].q4_cache = NULL; }
+            if(f->tensors[i].q5r_cache){ free(f->tensors[i].q5r_cache); f->tensors[i].q5r_cache = NULL; }
             f->tensors[i].q4_bytes = 0;
         }
     }
     if(f->q4_out_cache){ free(f->q4_out_cache); f->q4_out_cache = NULL; f->q4_out_bytes = 0; }
-     
+
     if(f->name_idx){ free(f->name_idx); f->name_idx = NULL; }
     if(f->map_base){
         if(f->use_mmap)munmap(f->map_base,f->map_len);
@@ -288,7 +279,6 @@ void mt_gguf_close(mt_gguf_file *f){
     free(f);
 }
 
- 
 static uint64_t mt_tensor_bytes(const mt_gguf_tensor_info *ti){
     if(!ti || ti->n_dims == 0 || ti->n_dims > 4) return 0;
     uint64_t n = 1;
@@ -341,7 +331,7 @@ int mt_gguf_validate_tensor_layout(mt_gguf_file *f){
 }
 
 const uint8_t *mt_gguf_tensor_data(mt_gguf_file *f,const mt_gguf_tensor_info *ti){
-     
+
     if(!f || !f->data_base || !ti) return NULL;
     uint64_t bytes = mt_tensor_bytes(ti);
     if(bytes == 0) return NULL;
@@ -375,10 +365,8 @@ static uint32_t mt_name_hash(const char *s){
     return h ? h : 1u;
 }
 
- 
 static int mt_build_name_idx(mt_gguf_file *f){
     uint64_t cap = 1;
-     
 
     if(f->tensor_count > (1ull<<23)) return -1;
     while(cap < f->tensor_count*2) cap <<= 1;
@@ -440,8 +428,6 @@ typedef struct {
     size_t step;
 } pre_arg;
 
- 
-
 static void *pre_worker(void *p){
     pre_arg *a = (pre_arg*)p;
     volatile unsigned char sink = 0;
@@ -458,7 +444,6 @@ void mt_gguf_preload(mt_gguf_file *f){
     size_t total = f->map_len;
     g_preload_hit = 0; g_preload_pct = 0;
 
-     
     size_t hint = total > (64u<<20) ? (64u<<20) : total;
     madvise((char*)f->map_base, hint, MADV_WILLNEED);
 
@@ -474,8 +459,7 @@ void mt_gguf_preload(mt_gguf_file *f){
         arg[i].base  = (const char*)f->map_base;
         arg[i].start = i * per;
         arg[i].end   = (i == nth-1) ? total : (i+1)*per;
-        arg[i].step  = 4096;    
-         
+        arg[i].step  = 4096;
 
         if(pthread_create(&th[i], NULL, pre_worker, &arg[i]) != 0){
             th[i] = 0;

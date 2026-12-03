@@ -166,10 +166,33 @@ command -v "$CC" >/dev/null 2>&1 || die "CC=$CC is not executable"
 
 # Default to the local tuning only: -march=native produces binaries that can
 # SIGILL on a different machine. Set MT_NATIVE=1 for a host-specific build.
-if [ "${MT_NATIVE:-0}" = "1" ]; then
-    ARCH_FLAGS="-march=native"
+# aarch64 上 -march=native 在 Termux 里经常探不出 CPU（clang 只能拿到 generic），
+# 于是 dotprod 分支永远编不进去。改成优先 -mcpu=native，并显式探测 dotprod。
+MACH=$(uname -m)
+if [ "$MACH" = "aarch64" ] || [ "$MACH" = "arm64" ]; then
+    if [ "${MT_NATIVE:-0}" = "1" ]; then
+        ARCH_FLAGS="-mcpu=native"
+        # 探测是否真的拿到了 dotprod（编译一个空文件，看宏）
+        if ! printf '#if !defined(__ARM_FEATURE_DOTPROD)\n#error no\n#endif\nint x;\n' \
+             | $CC $ARCH_FLAGS -x c -c - -o /dev/null 2>/dev/null; then
+            echo "[build] -mcpu=native 没给出 dotprod，尝试 -march=armv8.2-a+dotprod"
+            # 只有 CPU 真的报了 asimddp 才敢用，否则在无 sdot 的核上会 SIGILL
+            if grep -qw asimddp /proc/cpuinfo 2>/dev/null && \
+               printf '#if !defined(__ARM_FEATURE_DOTPROD)\n#error no\n#endif\nint x;\n' \
+               | $CC -march=armv8.2-a+dotprod -x c -c - -o /dev/null 2>/dev/null; then
+                ARCH_FLAGS="-march=armv8.2-a+dotprod -mtune=native"
+                echo "[build] 用 -march=armv8.2-a+dotprod（A76 及更新都支持 sdot）"
+            fi
+        fi
+    else
+        ARCH_FLAGS="-mtune=native"
+    fi
 else
-    ARCH_FLAGS="-mtune=native"
+    if [ "${MT_NATIVE:-0}" = "1" ]; then
+        ARCH_FLAGS="-march=native"
+    else
+        ARCH_FLAGS="-mtune=native"
+    fi
 fi
 CFLAGS="${CFLAGS:--O3 $ARCH_FLAGS -funroll-loops -std=gnu11 -Wall -Wextra -Wno-unused-parameter}"
 LDFLAGS="${LDFLAGS:-}"

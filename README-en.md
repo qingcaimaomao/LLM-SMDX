@@ -29,7 +29,7 @@
   OpenGL Vulkan 1.1 OpenGL ES CUDA are optional backends
 </p>
 
-**Current build LLM-SMDX** Chinese documentation [README-cn.md](README-cn.md)
+English documentation is this file/中文 [README-cn.md](README-cn.md)
 
 ## Overview
 
@@ -47,15 +47,12 @@ Vulkan 1.1 compute shader backend
 
 This release is a technical preview
 Not a production inference service
-The CPU path and container boundaries have regression tests and ASan UBSan checks
-GPU NPU and malicious-input fuzzing are still being expanded
 
 ## Advantages
 
 - Lightweight
 - Low disk usage
 - CPU build executables use only about 2.6MB excluding model files
-- ZIP64 support; a single `.mtmd` can exceed 4GB
 - No Python or PyTorch runtime dependency
 - CPU backend by default
 - Optional Vulkan 1.1 compute shader backend
@@ -141,12 +138,17 @@ All build artifacts use lowercase names
 Test setup
 - Model Qwen2.5-0.5B-Instruct Q4_K_M
 - KV cache f32 (default)
-- Context 256
-- 64 generated tokens
+- Context 512
 - Temperature 0
 
-- OPPO R15 standard edition / Helio P60 / 4 cores / 6GB RAM / no GPU / 9.69 tok/s (NEON)
-- x86_64 cloud host / AMD EPYC 9Y24 / 2 vCPU / 4GB RAM / no GPU / 31.47 tok/s (portable build, runtime AVX2 dispatch)
+Phone ARM64, 8 identical A53/A55 cores, P60 SoC, no dotprod, no i8mm
+- 30.7 tok/s best case, -Rr 4bit -Rrffn 4bit
+- 23.7 tok/s, only -Rr 4bit
+- 13.52 tok/s, the best -Rr 4bit run, other runs land in 12.2 to 13.52
+- llama.cpp -t 4, Prompt 23.8 to 26.0 t/s, Gen 12.3 to 12.6 tok/s
+
+- x86_64 cloud host / AMD EPYC 9Y24 / 2 vCPU / 4GB RAM / no GPU / 66.4 to 68.4 tok/s (portable build, runtime AVX2 dispatch)
+- x86_64 llama.cpp 34.4 to 47.2
 
 ## Build options
 
@@ -157,7 +159,7 @@ MT_WARN=1 ./build.sh         # print compiler warnings (default is a count only)
 MT_BIND=1 ./build.sh         # spread worker threads across cores by index
 ```
 
-On x86_64 the quantized dot products (Q4_K / Q5_0 / Q6_K / Q4_0 / Q8_0) and the f32 dot
+On x86_64 the quantized dot products (Q4_K / Q5_0 / Q6_K / Q4_0 / Q5_0 / Q8_0) and the f32 dot
 product pick AVX2 at runtime and fall back to scalar kernels when it is unavailable, so one
 binary runs on old CPUs. ARM uses NEON.
 
@@ -165,7 +167,7 @@ binary runs on old CPUs. ARM uses NEON.
 
 - `src` C sources
 - `shaders` Vulkan compute shaders
-- `prebuilt` x86_64 Linux prebuilt GPU libraries
+- `prebuilt` prebuilt GPU libraries
 - `build.sh` build script
 
 ## Security

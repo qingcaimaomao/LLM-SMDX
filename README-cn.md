@@ -30,7 +30,7 @@
   OpenGL Vulkan 1.1 OpenGL ES CUDA 为可选后端
 </p>
 
-**当前构建 LLM-SMDX** 中文文档为本文件 English [README-en.md](README-en.md)
+中文文档为本文件/English [README-en.md](README-en.md)
 
 ## 项目简介
 
@@ -48,15 +48,12 @@ LLM-SMDX 是一个偏工程向的本地推理运行时
 
 当前版本为技术预览版本
 非生产级推理服务
-CPU 路径与容器边界已进行回归测试与 ASan UBSan 检查
-GPU NPU 与恶意输入 fuzz 仍在补充
 
 ## 优点
 
 - 轻量
 - 硬盘占用少
 - CPU 版九个可执行文件仅占约 2.6MB 不含模型文件
-- 支持 ZIP64，单个 `.mtmd` 可超过 4GB
 - 无 Python 与 PyTorch 运行时依赖
 - 默认使用 CPU 后端
 - 可选 Vulkan 1.1 compute shader 后端
@@ -142,12 +139,17 @@ HTTP 服务
 测试条件
 - 模型 Qwen2.5-0.5B-Instruct Q4_K_M
 - KV cache f32（默认）
-- 上下文 256
-- 生成 64 tokens
+- 上下文 512
 - 温度 0
 
-- OPPO R15 普通版 / Helio P60 / 4 核 / 6GB 内存 / 无 GPU / 9.69 tok/s(NEON)
-- x86_64 云主机 / AMD EPYC 9Y24 / 2 vCPU / 4GB 内存 / 无 GPU / 31.47 tok/s(AVX2 自动派发)
+手机 ARM64，8 核 A53/A55 同构，P60处理器，无 dotprod 无 i8mm
+- 30.7 tok/s极限，-Rr 4bit -Rrffn 4bit
+- 23.7 tok/s，只开 -Rr 4bit
+- 13.52 tok/s，-Rr 4bit 最好的一次，其他多次落在 12.2 到 13.52
+- llama.cpp -t 4，Prompt 23.8 到 26.0 t/s，Gen 12.3 到 12.6 tok/s
+
+- x86_64 云主机 / AMD EPYC 9Y24 / 2 vCPU / 4GB 内存 / 无 GPU / 66.4 到 68.4 tok/s(AVX2 自动派发)
+- x86_64 llama.cpp 34.4 到 47.2
 
 ## 构建选项
 
@@ -165,7 +167,7 @@ x86_64 上 Q4_K / Q5_0 / Q6_K / Q4_0 / Q5_0 / Q8_0 点积与 f32 点积在运行
 
 - `src` C 源码
 - `shaders` Vulkan compute shader
-- `prebuilt` x86_64 Linux 预编译 GPU 库
+- `prebuilt` 预编译 GPU 库
 - `build.sh` 编译脚本
 
 ## 安全说明

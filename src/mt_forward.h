@@ -14,8 +14,6 @@ typedef struct {
     int   is_gpt2;
     mt_model_info info;
 
-
-
     int   is_hybrid;
     int   ssm_d_conv;
     int   ssm_d_inner;
@@ -28,7 +26,6 @@ typedef struct {
 } mt_cfg;
 
 int mt_cfg_read(mt_gguf_file *f, mt_cfg *cfg);
-
 
 float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
                       int token_id, int pos,
@@ -47,5 +44,8 @@ float *mt_forward_batch(mt_gguf_file *f, const mt_cfg *cfg,
                         mt_kv_cache *kvc, const int *tokens, int n,
                         int start_pos);
 void mt_forward_deq_cache_clear(void);
+void mt_forward_prerepack(mt_gguf_file *f);
+int  mt_forward_set_q5r_mode(int m);
+int  mt_forward_set_rrffn(int on);
 #endif
 

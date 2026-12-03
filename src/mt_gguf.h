@@ -36,9 +36,11 @@ typedef struct {
     uint64_t  dims[4];
     uint32_t  type;
     uint64_t  offset;
-     
+
     void     *q4_cache;
     size_t    q4_bytes;
+    void     *q5r_cache;
+    size_t    q5r_bytes;
 } mt_gguf_tensor_info;
 
 typedef struct {
@@ -54,15 +56,12 @@ typedef struct {
     int                fd;
     uint8_t           *map_base;
     size_t             map_len;
-     
 
     void              *meta_buf;
     const uint8_t     *data_base;
-     
 
     void              *q4_out_cache;
     size_t             q4_out_bytes;
-     
 
     uint32_t          *name_idx;
     uint32_t           name_idx_cap;

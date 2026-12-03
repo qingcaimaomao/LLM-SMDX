@@ -13,23 +13,34 @@ void mt_ref_rope_neox(float *q, float *k,
                       int n_heads, int n_kv_heads, int head_dim,
                       int pos, float rope_theta);
 void mt_ref_silu(float *x, int n);
- 
+
 void mt_ref_layernorm(float *out, const float *x, const float *w, const float *b,
                       int n, float eps);
- 
+
 void mt_ref_gelu(float *x, int n);
 void mt_ref_softmax(float *x, int n);
 void mt_ref_matvec(const float *W, const float *x, float *y, int rows, int cols);
 int  mt_ref_attention(const float *Q, const float *K, const float *V, float *out,
                      int n_heads, int n_kv_heads, int head_dim, int n_kv);
 void mt_ref_set_threads(int n);
- 
+
 void mt_ref_parallel(void (*fn)(void *ctx, int tid, int begin, int end),
                      void *ctx, int n_items);
 const char *mt_ref_bind_info(void);
 int  mt_ref_get_threads(void);
+void mt_ref_warmup(int threads, int ms);
 extern double g_t_mv, g_t_at;
 extern double g_t_norm, g_t_rope, g_t_kv, g_t_ele, g_t_head;
+int  mt_ref_matvec_q5r4(const void *blob, size_t group_bytes,
+                        const float *x, float *y, int rows, int cols);
+int  mt_ref_matvec_q4r4(const void *blob, size_t group_bytes,
+                        const float *x, float *y, int rows, int cols);
+int  mt_ref_matmul_int4(const void *blob, size_t group_bytes, const float *X, float *Y,
+                        int batch, int rows, int cols);
+int  mt_ref_matmul_blk(const void *W, unsigned type, const float *X, float *Y,
+                       int batch, int rows, int cols);
+int  mt_ref_matvec_q5r(const int8_t *qs, const uint16_t *dw, size_t row_bytes,
+                       const float *x, float *y, int rows, int cols);
 int  mt_ref_matvec_quant(const void *W, unsigned type,
                          const float *x, float *y, int rows, int cols);
 int  mt_ref_matmul(const void *W, unsigned type,
