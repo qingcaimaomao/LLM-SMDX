@@ -146,15 +146,16 @@ HTTP 服务
 - KV cache f32（默认）
 - 上下文 512
 - 温度 0
+- 同窗口交替跑
 
 手机 ARM64，8 核 A53/A55 同构，P60处理器，无 dotprod 无 i8mm
 - 30.7 tok/s极限，-Rr 4bit -Rrffn 4bit
-- 23.7 tok/s，只开 -Rr 4bit
-- 13.52 tok/s，-Rr 4bit 最好的一次，其他多次落在 12.2 到 13.52
+- 23.7 tok/s，只开 -Rr 4bit，4bit记录
+- 13.52 tok/s，-Rr 4bit 最好的一次，其他多次落在 12.35 到 13.52
 - llama.cpp -t 4，Prompt 23.8 到 26.0 t/s，Gen 12.3 到 12.6 tok/s
 
-- x86_64 云主机 / AMD EPYC 9Y24 / 2 vCPU / 4GB 内存 / 无 GPU / 66.4 到 68.4 tok/s(AVX2 自动派发)
-- x86_64 llama.cpp 34.4 到 47.2
+- x86_64 云主机 / 121.0 到 125.5 tok/s(AVX512)
+- x86_64 llama.cpp / 183.0 tok/s
 
 ## 构建选项
 
@@ -164,9 +165,6 @@ MT_NATIVE=1 ./build.sh       # 加上 -march=native，只在本机运行
 MT_WARN=1 ./build.sh         # 打印编译告警详情（默认只汇总数量）
 MT_BIND=1 ./build.sh         # 运行时按核心序号分散绑核
 ```
-
-x86_64 上 Q4_K / Q5_0 / Q6_K / Q4_0 / Q5_0 / Q8_0 点积与 f32 点积在运行时检测 AVX2，
-检测不到时自动回退到标量实现，同一份二进制可在老 CPU 上运行。ARM 走 NEON。
 
 ## 目录结构
 

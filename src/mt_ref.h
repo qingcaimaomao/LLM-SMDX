@@ -43,6 +43,8 @@ int  mt_ref_matvec_q5r(const int8_t *qs, const uint16_t *dw, size_t row_bytes,
                        const float *x, float *y, int rows, int cols);
 int  mt_ref_matvec_quant(const void *W, unsigned type,
                          const float *x, float *y, int rows, int cols);
+void mt_x8_free_all(void);
+void mt_ref_k16_warm(const void *W, unsigned type, int rows, int nblk);
 int  mt_ref_matmul(const void *W, unsigned type,
                    const float *X, float *Y,
                    int batch, int rows, int cols);

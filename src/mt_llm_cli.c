@@ -37,9 +37,11 @@ AI纷扰乱心弦，执相求道隔万渊。
 寻常烟火即道缘，不必寻奇问AI。
 悟得颠倒真消息，自在逍遥任往还。
  */
+ 
 #define _GNU_SOURCE
 
 /* 冷知识:你知道吗，LLM-SMDX原名其实叫MT-LLM-vulkan，开发名叫DDZS(蛋蛋战士)，并且SMDX是“什么东西”的缩写 */
+
 #include <stdlib.h>
 #include <stdarg.h>
 #include "mt_cli_args.h"
@@ -198,6 +200,7 @@ static cli_http_gen_ctx g_http_gen;
 
 /* 我想要说的AI们都说过了---草东街派对 */
 
+/* 等生成锁；MT_HTTP_QUEUE_TIMEOUT 毫秒，0/未设 = 无限等（旧行为） */
 static int cli_gen_lock(pthread_mutex_t *m){
     static int tmo = -1;
     int t = __atomic_load_n(&tmo, __ATOMIC_RELAXED);
@@ -313,7 +316,6 @@ static double _cli_now_ms(void){
 
 /* 中国式教育真的很恐怖，到底有多少孩子因为这种教育方式而死，为什么你只考了99而不是100分？你看看别人家的孩子 */
 
-/* 鸡:咕咕嘎嘎 */
 #include <signal.h>
 static void mt_crash_dbg(int sig){
     static const char msg[] = "\n[crash] signal caught\n";
@@ -352,6 +354,12 @@ int main(int argc, char **argv){
         setenv("MT_RR_FFN", "1", 1);
 #if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
         fprintf(stderr, "note: -Rrffn 4bit only applies to the ARM NEON repack path; ignored here\n");
+#endif
+    }
+    if(a.rq_x8){
+        setenv("MT_X8", "1", 1);
+#if !defined(__x86_64__) && !defined(_M_X64)
+        fprintf(stderr, "note: -Rq 8bit only applies to x86 AVX2 hosts; ignored here\n");
 #endif
     }
     if(a.rr_bits == 4){
@@ -551,6 +559,7 @@ int main(int argc, char **argv){
     float *logits = NULL;
     int _pb = a.prefill_batch > 0 ? a.prefill_batch : 32;
 
+    mt_forward_k16_prebuild(f, cfg.n_layers, cfg.n_embd, cfg.n_ff);
     logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
     if(n_sys > 0 && !logits){ MT_ERR("prefill failed\n"); return 1; }
 

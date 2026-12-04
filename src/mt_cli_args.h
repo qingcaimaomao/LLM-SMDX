@@ -31,6 +31,7 @@ typedef struct {
     int   npu_layers;
     int   mem_guard_mb;
     int   rr_bits;
+    int   rq_x8;
     int   rr_ffn;
     int   http;
     int   no_error;

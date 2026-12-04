@@ -247,3 +247,29 @@ float mt_dot_quant_neon(const void *row, unsigned type, const float *x, int cols
     }
     return acc;
 }
+
+#if defined(__aarch64__) || defined(__arm__)
+int   mt_k16_ok(void){ return 0; }
+void  mt_k16_build_q4(const void *w,int rs,int nb,uint8_t *q,float *sc){(void)w;(void)rs;(void)nb;(void)q;(void)sc;}
+void  mt_k16_build_q6(const void *w,int rs,int nb,uint8_t *q,float *sc){(void)w;(void)rs;(void)nb;(void)q;(void)sc;}
+void  mt_k16_build_q8(const void *w,int rs,int nb,uint8_t *q,float *sc){(void)w;(void)rs;(void)nb;(void)q;(void)sc;}
+int   mt_k16_row4(unsigned type,const uint8_t *q,const float *sc,
+                  const block_q8_K *const *av,int nq,int nblk,float *out){
+    (void)type;(void)q;(void)sc;(void)av;(void)nq;(void)nblk;(void)out; return 0;
+}
+int   mt_x8_ok(void){ return 0; }
+void  mt_x8_build(unsigned t,const void *w,int nb,uint8_t *q){(void)t;(void)w;(void)nb;(void)q;}
+void  mt_x8_scales(unsigned t,const void *w,int nb,float *sc){(void)t;(void)w;(void)nb;(void)sc;}
+int   mt_x8_row_k(unsigned t,const uint8_t *qx,const void *w,const float *scb,
+                  const void *const *av,int nq,int nb,float *out){
+    (void)t;(void)qx;(void)w;(void)scb;(void)av;(void)nq;(void)nb;(void)out; return 0;
+}
+int   mt_q4v_row(const void *w,const block_q8_K *const *av,int nq,int nb,float *out){
+    (void)w;(void)av;(void)nq;(void)nb;(void)out; return 0;
+}
+void *mt_q5v_prepare(const block_q8_0 *const *av,const float *asc,int nq,int nblk){
+    (void)av;(void)asc;(void)nq;(void)nblk; return 0;
+}
+int   mt_q5v_rows(void *h,const void *w,float *out){(void)h;(void)w;(void)out; return 0;}
+void  mt_q5v_free(void *h){(void)h;}
+#endif

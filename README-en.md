@@ -145,15 +145,16 @@ Test setup
 - KV cache f32 (default)
 - Context 512
 - Temperature 0
+- Same-window alternating runs
 
 Phone ARM64, 8 identical A53/A55 cores, P60 SoC, no dotprod, no i8mm
 - 30.7 tok/s best case, -Rr 4bit -Rrffn 4bit
-- 23.7 tok/s, only -Rr 4bit
-- 13.52 tok/s, the best -Rr 4bit run, other runs land in 12.2 to 13.52
+- 23.7 tok/s, only -Rr 4bit, 4-bit recording
+- 13.52 tok/s, the best -Rr 4bit run, other runs land in 12.35 to 13.52
 - llama.cpp -t 4, Prompt 23.8 to 26.0 t/s, Gen 12.3 to 12.6 tok/s
 
-- x86_64 cloud host / AMD EPYC 9Y24 / 2 vCPU / 4GB RAM / no GPU / 66.4 to 68.4 tok/s (portable build, runtime AVX2 dispatch)
-- x86_64 llama.cpp 34.4 to 47.2
+- x86_64 cloud host / 125.5tok/s
+- x86_64 llama.cpp / 183.0tok/s
 
 ## Build options
 
@@ -163,10 +164,6 @@ MT_NATIVE=1 ./build.sh       # add -march=native, host-only binary
 MT_WARN=1 ./build.sh         # print compiler warnings (default is a count only)
 MT_BIND=1 ./build.sh         # spread worker threads across cores by index
 ```
-
-On x86_64 the quantized dot products (Q4_K / Q5_0 / Q6_K / Q4_0 / Q5_0 / Q8_0) and the f32 dot
-product pick AVX2 at runtime and fall back to scalar kernels when it is unavailable, so one
-binary runs on old CPUs. ARM uses NEON.
 
 ## Layout
 

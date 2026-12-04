@@ -230,6 +230,7 @@ void mt_ref_gelu(float *x, int n){
 }
 
 void mt_ref_silu(float *x, int n){
+    if(mt_silu_x86(x, n) == 0) return;
     for(int i=0;i<n;i++) x[i] = x[i] / (1.0f + expf(-x[i]));
 }
 
@@ -574,6 +575,7 @@ static void mt_pool_init(int n){
     g_nbig_workers = want_workers;
     if(g_nbig_workers > want_workers) g_nbig_workers = want_workers;
 
+    if(getenv("MT_POOL_LOG")) fprintf(stderr, "[pool] n=%d want=%d cur=%d online=%d\n", n, want_workers, g_nworkers, online);
     int created = g_nworkers;
     for(int i = created; i < want_workers; i++){
         g_wargs[i].tid = i;
@@ -634,7 +636,9 @@ static void mt_wait_round(int nw, int ep){
     for(int spins = 0; !mt_round_done(nw, ep); spins++){
         if(__atomic_load_n(&g_pool_shutdown, __ATOMIC_RELAXED)) return;
         if(spins < g_spin_max){
-            if((spins & 1023) == 0) sched_yield();
+#if defined(__x86_64__) || defined(__i386__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
             continue;
         }
         struct timespec ts;
@@ -667,7 +671,6 @@ static void mt_pool_run(mt_mv_task *tasks, int n){
     }
 
     mt_mv_worker(&tasks[0]);
-
     mt_wait_round(nworkers_used, ep);
 }
 
@@ -777,6 +780,7 @@ typedef struct {
     int *err;
 } mt_attn_slice;
 
+
 static void mt_attn_run_slice(const mt_attn_slice *j){
     const int hd = j->head_dim;
     float *scores = (float*)malloc((size_t)j->n_kv * sizeof(float));
@@ -802,14 +806,18 @@ static void mt_attn_run_slice(const mt_attn_slice *j){
                 s += vaddvq_f32(vmulq_f32(vld1q_f32(q+d), vld1q_f32(kk+d)));
             for(; d < hd; d++) s += q[d]*kk[d];
 #else
+            float s;
+            if(mt_x86_avx2()) s = mt_dotf_avx2(q, kk, hd);
+            else {
             float s0=0,s1=0,s2=0,s3=0;
             int d=0;
             for(; d+3 < hd; d+=4){
                 s0 += q[d]*kk[d];   s1 += q[d+1]*kk[d+1];
                 s2 += q[d+2]*kk[d+2]; s3 += q[d+3]*kk[d+3];
             }
-            float s = (s0+s1)+(s2+s3);
+            s = (s0+s1)+(s2+s3);
             for(; d < hd; d++) s += q[d]*kk[d];
+            }
 #endif
             scores[i] = s * j->scale;
         }
@@ -1261,6 +1269,7 @@ int mt_ref_matvec_q5r(const int8_t *qs, const uint16_t *dw, size_t row_bytes,
 #endif
 }
 
+static int mt_q8_mv_k16(const void *W, const void *a0, float *y, int rows, int nblk, int tsz);
 static int mt_matvec_quant_q8(const void *W, unsigned type,
                               const float *x, float *y, int rows, int cols){
 
@@ -1299,6 +1308,11 @@ static int mt_matvec_quant_q8(const void *W, unsigned type,
         a_0 = c_0;
         mt_quantize_row_q8_0(x, a_0, cols);
     } else return -1;
+
+    if(type == MT_GGML_TYPE_Q8_0 && blck == 32){
+        int nblk8 = cols / 32;
+        if(mt_q8_mv_k16(W, a_0, y, rows, nblk8, tsz) == 0) return 0;
+    }
 
     struct timespec _q0, _q1; clock_gettime(CLOCK_MONOTONIC, &_q0);
     mt_pool_init(g_want_threads);
@@ -1378,6 +1392,110 @@ int mt_ref_matvec_quant(const void *W, unsigned type,
     return _r;
 }
 
+typedef struct { const void *key; int groups; int nblk; int qpb; int spb; uint8_t *q; float *sc; } mt_k16ent;
+static mt_k16ent *g_k16 = NULL;
+static int g_k16n = 0, g_k16cap = 0;
+
+static const mt_k16ent *mt_k16_get(const void *W, unsigned type, int rows, int nblk);
+
+static int mt_q8_mv_k16(const void *W, const void *a0, float *y, int rows, int nblk, int tsz){
+    const mt_k16ent *ke = mt_k16_get(W, MT_GGML_TYPE_Q8_0, rows, nblk);
+    if(getenv("MT_Q8DBG")) fprintf(stderr,"[q8mv] rows=%d nblk=%d ke=%p\n", rows, nblk, (const void*)ke);
+    if(!ke) return -1;
+    const block_q8_K *av1[1];
+    av1[0] = (const block_q8_K *)a0;
+    int r = 0;
+    for(; r + 15 < rows; r += 16){
+        float kr[16];
+        int nt = mt_k16_row4(MT_GGML_TYPE_Q8_0,
+                             ke->q + (size_t)(r/16)*(size_t)nblk*(size_t)ke->qpb,
+                             ke->sc + (size_t)(r/16)*(size_t)nblk*(size_t)ke->spb,
+                             av1, 1, nblk, kr);
+        if(nt != 1) return -1;
+        for(int i = 0; i < 16; i++) y[r+i] = kr[i];
+    }
+    for(; r < rows; r++)
+        y[r] = vec_dot_dispatch((const uint8_t *)W + (size_t)r*(size_t)nblk*(size_t)tsz,
+                                MT_GGML_TYPE_Q8_0, NULL, (const block_q8_0 *)a0, nblk);
+    return 0;
+}
+
+void mt_ref_k16_warm(const void *W, unsigned type, int rows, int nblk){
+    (void)mt_k16_get(W, type, rows, nblk);
+}
+
+static const mt_k16ent *mt_k16_get(const void *W, unsigned type, int rows, int nblk){
+    if(!mt_k16_ok()) return NULL;
+    if((rows % 16) || nblk <= 0) return NULL;
+    int qpb, spb, tsz;
+    if(type == MT_GGML_TYPE_Q4_K){ qpb = 4096; spb = 256; tsz = (int)sizeof(block_q4_K); }
+    else if(type == MT_GGML_TYPE_Q6_K){ qpb = 4096; spb = 256; tsz = (int)sizeof(block_q6_K); }
+    else if(type == MT_GGML_TYPE_Q8_0){ qpb = 512; spb = 16; tsz = (int)sizeof(block_q8_0); }
+    else return NULL;
+    for(int i = 0; i < g_k16n; i++) if(g_k16[i].key == W) return &g_k16[i];
+    const int groups = rows / 16;
+    const size_t qb = (size_t)groups * (size_t)nblk * (size_t)qpb;
+    const size_t scn = (size_t)groups * (size_t)nblk * (size_t)spb;
+    uint8_t *q = (uint8_t *)malloc(qb);
+    float *sc = (float *)malloc(scn * sizeof(float));
+    if(!q || !sc){ free(q); free(sc); return NULL; }
+    const int rowstride = nblk * tsz;
+    for(int g = 0; g < groups; g++){
+        const uint8_t *base = (const uint8_t *)W + (size_t)g * 16 * (size_t)rowstride;
+        uint8_t *qg = q + (size_t)g * (size_t)nblk * (size_t)qpb;
+        float *sg = sc + (size_t)g * (size_t)nblk * (size_t)spb;
+        if(type == MT_GGML_TYPE_Q4_K) mt_k16_build_q4(base, rowstride, nblk, qg, sg);
+        else if(type == MT_GGML_TYPE_Q6_K) mt_k16_build_q6(base, rowstride, nblk, qg, sg);
+        else if(type == MT_GGML_TYPE_Q8_0) mt_k16_build_q8(base, rowstride, nblk, qg, sg);
+        else return NULL;
+    }
+    if(g_k16n == g_k16cap){
+        int cap = g_k16cap ? g_k16cap * 2 : 8;
+        mt_k16ent *p = (mt_k16ent *)realloc(g_k16, (size_t)cap * sizeof(*p));
+        if(!p){ free(q); free(sc); return NULL; }
+        g_k16 = p; g_k16cap = cap;
+    }
+    g_k16[g_k16n].key = W; g_k16[g_k16n].groups = groups;
+    g_k16[g_k16n].nblk = nblk; g_k16[g_k16n].q = q; g_k16[g_k16n].sc = sc;
+    g_k16[g_k16n].qpb = qpb; g_k16[g_k16n].spb = spb;
+    if(getenv("MT_K16_LOG"))
+        fprintf(stderr, "[k16] t=%u groups=%d nblk=%d %.1f MB\n", type, groups, nblk, (double)(qb + scn*4)/1048576.0);
+    return &g_k16[g_k16n++];
+}
+
+typedef struct { const void *key; unsigned type; int nblk; uint8_t *q; float *sc; } mt_x8ent;
+static mt_x8ent *g_x8 = NULL;
+static int g_x8n = 0, g_x8cap = 0;
+
+static const mt_x8ent *mt_x8_get(const void *W, unsigned type, int rows, int nblk){
+    if(!mt_x8_ok()) return NULL;
+    if(type != MT_GGML_TYPE_Q4_K && type != MT_GGML_TYPE_Q6_K) return NULL;
+    for(int i = 0; i < g_x8n; i++) if(g_x8[i].key == W) return &g_x8[i];
+    const size_t nq = (size_t)rows * (size_t)nblk * 256u;
+    const size_t ns = (size_t)rows * (size_t)nblk * 64u;
+    uint8_t *q = (uint8_t *)malloc(nq);
+    float *sc = (float *)malloc(ns * sizeof(float));
+    if(!q || !sc){ free(q); free(sc); return NULL; }
+    mt_x8_build(type, W, rows * nblk, q);
+    mt_x8_scales(type, W, rows * nblk, sc);
+    if(g_x8n == g_x8cap){
+        int cap = g_x8cap ? g_x8cap * 2 : 8;
+        mt_x8ent *p = (mt_x8ent *)realloc(g_x8, (size_t)cap * sizeof(*p));
+        if(!p){ free(q); free(sc); return NULL; }
+        g_x8 = p; g_x8cap = cap;
+    }
+    g_x8[g_x8n].key = W; g_x8[g_x8n].type = type;
+    g_x8[g_x8n].nblk = nblk; g_x8[g_x8n].q = q; g_x8[g_x8n].sc = sc;
+    if(getenv("MT_X8_LOG"))
+        fprintf(stderr, "[x8] expand rows=%d nblk=%d %.1f MB\n", rows, nblk, (double)(nq + ns*4)/1048576.0);
+    return &g_x8[g_x8n++];
+}
+
+void mt_x8_free_all(void){
+    for(int i = 0; i < g_x8n; i++){ free(g_x8[i].q); free(g_x8[i].sc); }
+    free(g_x8); g_x8 = NULL; g_x8n = g_x8cap = 0;
+}
+
 typedef struct {
     const void *W;
     unsigned    type;
@@ -1391,6 +1509,8 @@ typedef struct {
     const block_q8_0 *a0;
     int         use_deq;   /* prefill: dequantize each weight row once, reuse */
     float      *rbuf;      /* scratch row buffer for use_deq (owned by caller) */
+    const uint8_t *x8q;
+    const float   *x8s;
 } mt_mm_task;
 
 /* Prefill: dequantize one weight row into `rbuf` and reuse it for every token
@@ -1463,10 +1583,27 @@ static void mt_mm_worker_dequant(mt_mm_task *t){
 }
 
 static void mt_mm_worker_range(mt_mm_task *t){
+
     if(t->use_deq){ mt_mm_worker_dequant(t); return; }
     const uint8_t *W = t->W;
     int nblk_ = t->nblk, tsz_ = t->tsz, rows_ = t->rows;
 
+    if(t->ak || t->a0){
+        static int _ch4 = -1, _ch5 = -1;
+        if(_ch4 < 0){ const char *e = getenv("MT_MMCH4"); _ch4 = e ? atoi(e) : 32; }
+        if(_ch5 < 0){ const char *e = getenv("MT_MMCH5"); _ch5 = e ? atoi(e) : 12; }
+        int ch = t->ak ? _ch4 : _ch5;
+        if(ch < 2) ch = 2;
+        if(t->b_end - t->b_start > ch){
+            mt_mm_task sub = *t;
+            for(int c0 = t->b_start; c0 < t->b_end; c0 += ch){
+                sub.b_start = c0;
+                sub.b_end = (c0 + ch < t->b_end) ? c0 + ch : t->b_end;
+                mt_mm_worker_range(&sub);
+            }
+            return;
+        }
+    }
     if(t->ak || t->a0){
         int nq = t->b_end - t->b_start;
 
@@ -1527,6 +1664,82 @@ static void mt_mm_worker_range(mt_mm_task *t){
 
         static int _multi_env = -1;
         if(_multi_env < 0){ const char *e = getenv("MT_NO_MULTI"); _multi_env = e ? atoi(e) : 0; }
+        if(t->x8q && t->ak && nq >= 1 && nq <= 32 &&
+           (t->type == MT_GGML_TYPE_Q4_K || t->type == MT_GGML_TYPE_Q6_K)){
+            const block_q8_K *ap[32];
+            float res[32];
+            for(int b = 0; b < nq; b++)
+                ap[b] = t->ak + (size_t)(t->b_start + b) * (size_t)nblk_;
+            int done = 1;
+            for(int r = t->r_start; r < t->r_end; r++){
+                const uint8_t *row = W + (size_t)r * (size_t)nblk_ * (size_t)tsz_;
+                if(!mt_x8_row_k(t->type, t->x8q + (size_t)r * (size_t)nblk_ * 256u, row,
+                                t->x8s + (size_t)r * (size_t)nblk_ * 64u,
+                                (const void *const *)ap, nq, nblk_, res)){ done = 0; break; }
+                for(int b = 0; b < nq; b++)
+                    t->Y[(size_t)(t->b_start + b) * rows_ + r] = res[b];
+            }
+            if(done) return;
+        }
+        if(!_multi_env && t->ak && nq >= 1 && nq <= 32 &&
+           (t->type == MT_GGML_TYPE_Q4_K || t->type == MT_GGML_TYPE_Q6_K)){
+            const block_q8_K *ap[32];
+            float res[32];
+            for(int b = 0; b < nq; b++)
+                ap[b] = t->ak + (size_t)(t->b_start + b) * (size_t)nblk_;
+            {
+                const mt_k16ent *ke = mt_k16_get(W, t->type, rows_, nblk_);
+                if(ke && nq >= 4){
+                    float kr[512];
+                    int ra = (t->r_start + 15) & ~15;
+                    if(ra > t->r_end) ra = t->r_end;
+                    int r = t->r_start;
+                    for(; r < ra; r++){
+                        const uint8_t *row = W + (size_t)r * (size_t)nblk_ * (size_t)tsz_;
+                        for(int b = 0; b < nq; b++)
+                            t->Y[(size_t)(t->b_start + b) * rows_ + r] =
+                                vec_dot_dispatch(row, t->type,
+                                    t->ak + (size_t)(t->b_start + b) * (size_t)nblk_, NULL, nblk_);
+                    }
+                    for(; r + 15 < t->r_end; r += 16){
+                        const size_t gi = (size_t)(r / 16);
+                        int nt = mt_k16_row4(t->type, ke->q + gi * (size_t)nblk_ * (size_t)ke->qpb,
+                                             ke->sc + gi * (size_t)nblk_ * (size_t)ke->spb,
+                                             ap, nq, nblk_, kr);
+                        if(nt < 4) break;
+                        for(int b = 0; b < nt; b++)
+                            for(int i = 0; i < 16; i++)
+                                t->Y[(size_t)(t->b_start + b) * rows_ + r + i] = kr[b*16 + i];
+                        for(int b = nt; b < nq; b++)
+                            for(int i = 0; i < 16; i++){
+                                const uint8_t *row = W + (size_t)(r + i) * (size_t)nblk_ * (size_t)tsz_;
+                                t->Y[(size_t)(t->b_start + b) * rows_ + r + i] =
+                                    vec_dot_dispatch(row, t->type,
+                                        t->ak + (size_t)(t->b_start + b) * (size_t)nblk_, NULL, nblk_);
+                            }
+                    }
+                    for(; r < t->r_end; r++){
+                        const uint8_t *row = W + (size_t)r * (size_t)nblk_ * (size_t)tsz_;
+                        for(int b = 0; b < nq; b++)
+                            t->Y[(size_t)(t->b_start + b) * rows_ + r] =
+                                vec_dot_dispatch(row, t->type,
+                                    t->ak + (size_t)(t->b_start + b) * (size_t)nblk_, NULL, nblk_);
+                    }
+                    return;
+                }
+            }
+            int done = 1;
+            for(int r = t->r_start; r < t->r_end; r++){
+                const uint8_t *row = W + (size_t)r * (size_t)nblk_ * (size_t)tsz_;
+                static int _noq4v = -1;
+                if(_noq4v < 0){ const char *e = getenv("MT_USE_Q4V"); _noq4v = e ? !atoi(e) : 1; }
+                if(!_noq4v && t->type == MT_GGML_TYPE_Q4_K && mt_q4v_row(row, ap, nq, nblk_, res)){
+                } else if(!mt_mm_multi_row_k(t->type, row, ap, nq, nblk_, res)){ done = 0; break; }
+                for(int b = 0; b < nq; b++)
+                    t->Y[(size_t)(t->b_start + b) * rows_ + r] = res[b];
+            }
+            if(done) return;
+        }
         if(!_multi_env && t->a0 && !t->ak && nq >= 2 &&
            (t->type == MT_GGML_TYPE_Q5_0 || t->type == MT_GGML_TYPE_Q8_0)){
             const block_q8_0 *ap[64];
@@ -1541,15 +1754,19 @@ static void mt_mm_worker_range(mt_mm_task *t){
                         for(int b = 0; b < nq; b++)
                             for(int i = 0; i < nblk_; i++)
                                 asc[(size_t)b * nblk_ + i] = fp16_to_fp32(ap[b][i].d);
+                        void *vh = (t->type == MT_GGML_TYPE_Q5_0)
+                            ? mt_q5v_prepare(ap, asc, nq, nblk_) : NULL;
                         int done = 1;
                         for(int r = t->r_start; r < t->r_end; r++){
                             const uint8_t *row = W + (size_t)r * (size_t)nblk_ * (size_t)tsz_;
-                            if(!mt_mm_multi_row(t->type, row, ap, asc, nq, nblk_, res)){
+                            if(vh && mt_q5v_rows(vh, row, res)){
+                            } else if(!mt_mm_multi_row(t->type, row, ap, asc, nq, nblk_, res)){
                                 done = 0; break;
                             }
                             for(int b = 0; b < nq; b++)
                                 t->Y[(size_t)(t->b_start + b) * rows_ + r] = res[b];
                         }
+                        mt_q5v_free(vh);
                         free(res);
                         if(done){ free(asc); return; }
                     }
@@ -1591,11 +1808,6 @@ static void mt_mm_worker_range(mt_mm_task *t){
             }
         }
     }
-}
-
-static void *mt_mm_thread(void *p){
-    mt_mm_worker_range((mt_mm_task*)p);
-    return NULL;
 }
 
 typedef struct {
@@ -1657,12 +1869,65 @@ static void mt_blk_range(void *ctx, int tid, int r0, int r1){
     }
 }
 
+typedef struct {
+    const uint8_t *W; unsigned type; float *Y;
+    int rows, nblk, tsz, nq;
+    const block_q8_K *av[32];
+} mt_qk_job;
+
+static void mt_qk_range(void *ctx, int tid, int r0, int r1){
+    (void)tid;
+    mt_qk_job *j = (mt_qk_job*)ctx;
+    float res[32];
+    for(int r = r0; r < r1; r++){
+        const uint8_t *row = j->W + (size_t)r * (size_t)j->nblk * (size_t)j->tsz;
+        if(!mt_mm_multi_row_k(j->type, row, j->av, j->nq, j->nblk, res)) return;
+        for(int b = 0; b < j->nq; b++) j->Y[(size_t)b * j->rows + r] = res[b];
+    }
+}
+
 int mt_ref_matmul_blk(const void *W, unsigned type, const float *X, float *Y,
                       int batch, int rows, int cols){
     if(!W || !X || !Y || batch <= 0 || rows <= 0 || cols <= 0) return -1;
     int blck = mt_type_blck(type), tsz = mt_type_size(type);
     if(blck <= 0 || blck > 256 || tsz <= 0 || cols % blck) return -1;
     int nblk = cols / blck;
+    if(mt_x86_avx2() && !getenv("MT_NO_QK") && batch >= 2 && batch <= 32 && blck == 256 &&
+       (type == MT_GGML_TYPE_Q4_K || type == MT_GGML_TYPE_Q6_K)){
+        block_q8_K *ak = (block_q8_K*)malloc((size_t)batch * (size_t)nblk * sizeof(block_q8_K));
+        if(ak){
+            for(int b = 0; b < batch; b++)
+                mt_quantize_row_q8_K(X + (size_t)b * cols, ak + (size_t)b * nblk, cols);
+            mt_qk_job qj;
+            memset(&qj, 0, sizeof(qj));
+            qj.W = (const uint8_t*)W; qj.type = type; qj.Y = Y;
+            qj.rows = rows; qj.nblk = nblk; qj.tsz = tsz; qj.nq = batch;
+            for(int b = 0; b < batch; b++) qj.av[b] = ak + (size_t)b * nblk;
+            mt_pool_init(g_want_threads);
+            int nq_nt = g_want_threads;
+            if(nq_nt < 1) nq_nt = 1;
+            if(nq_nt > g_nworkers + 1) nq_nt = g_nworkers + 1;
+            if(rows < nq_nt * 8) nq_nt = rows / 8;
+            if(nq_nt < 1) nq_nt = 1;
+            if(nq_nt == 1){
+                mt_qk_range(&qj, 0, 0, rows);
+            } else {
+                mt_mv_task tk[MT_MAX_WORKERS];
+                int cnts_[MT_MAX_WORKERS];
+                mt_split_rows(rows, nq_nt, cnts_);
+                int st = 0;
+                for(int i = 0; i < nq_nt; i++){
+                    memset(&tk[i], 0, sizeof(tk[i]));
+                    tk[i].gfn = mt_qk_range; tk[i].gctx = &qj;
+                    tk[i].gbegin = st; tk[i].gend = st + cnts_[i];
+                    st += cnts_[i];
+                }
+                mt_pool_run(tk, nq_nt);
+            }
+            free(ak);
+            return 0;
+        }
+    }
     mt_blk_job job = { (const uint8_t*)W, type, X, Y, batch, rows, cols, blck, tsz, nblk };
     mt_pool_init(g_want_threads);
     int nt = g_want_threads;
@@ -1775,6 +2040,8 @@ int mt_ref_matmul_int4(const void *blob, size_t group_bytes, const float *X, flo
 #endif
 }
 
+static void mt_mm_slice_fn(void *ctx, int tid, int begin, int end);
+
 static int mt_ref_matmul_impl(const void *W, unsigned type,
                    const float *X, float *Y,
                    int batch, int rows, int cols){
@@ -1838,9 +2105,11 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
         for(int b=0;b<batch;b++) mt_quantize_row_q8_0(X + (size_t)b*cols, a0 + (size_t)b*nblk, cols);
     }
 
+    mt_pool_init(g_want_threads);
     int nt = g_want_threads;
     if(nt < 1) nt = 1;
     if(rows < nt) nt = rows;
+    { const char *e = getenv("MT_PAR_MIN"); if(e){ int mn = atoi(e); if(rows < mn) nt = 1; } }
 
     if(nt == 1){
         mt_mm_task t;
@@ -1851,20 +2120,22 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
         t.rows=rows; t.cols=cols; t.blck=blck; t.tsz=tsz; t.nblk=nblk;
         t.ak=ak; t.a0=a0;
         t.use_deq = use_deq;
+        { const mt_x8ent *xe = mt_x8_get(W, type, rows, nblk);
+          if(xe){ t.x8q = xe->q; t.x8s = xe->sc; } }
         mt_mm_worker_range(&t);
         free(ak); free(a0);
         return 0;
     }
 
-    pthread_t th[MT_MAX_WORKERS];
     mt_mm_task tk[MT_MAX_WORKERS];
+    mt_mv_task tasks[MT_MAX_WORKERS];
     int cnts_[MT_MAX_WORKERS];
-    int started[MT_MAX_WORKERS];
-    memset(started, 0, sizeof(started));
+    const mt_x8ent *xent = mt_x8_get(W, type, rows, nblk);
     if(nt > g_nworkers + 1) nt = g_nworkers + 1;
     mt_split_rows(rows, nt, cnts_);
     int start = 0;
     memset(tk, 0, sizeof(tk));
+    memset(tasks, 0, sizeof(tasks));
     for(int i=0;i<nt;i++){
         int cnt = cnts_[i];
         tk[i].W=W; tk[i].type=type; tk[i].X=X; tk[i].Y=Y;
@@ -1874,19 +2145,15 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
         tk[i].blck=blck; tk[i].tsz=tsz; tk[i].nblk=nblk;
         tk[i].ak=ak; tk[i].a0=a0;
         tk[i].use_deq = use_deq;
+        tk[i].x8q = xent ? xent->q : NULL;
+        tk[i].x8s = xent ? xent->sc : NULL;
+        tasks[i].gfn = mt_mm_slice_fn;
+        tasks[i].gctx = &tk[i];
+        tasks[i].gbegin = i;
+        tasks[i].gend = i + 1;
         start += cnt;
-        if(i < nt-1){
-            if(pthread_create(&th[i], NULL, mt_mm_thread, &tk[i]) == 0){
-                started[i] = 1;
-            } else {
-
-                mt_mm_worker_range(&tk[i]);
-            }
-        } else {
-            mt_mm_worker_range(&tk[i]);
-        }
     }
-    for(int i=0;i<nt-1;i++) if(started[i]) pthread_join(th[i], NULL);
+    mt_pool_run(tasks, nt);
     free(ak); free(a0);
     return 0;
 }
@@ -1911,6 +2178,170 @@ int mt_ref_matmul(const void *W, unsigned type, const float *X, float *Y,
 #else
     return mt_ref_matmul_impl(W, type, X, Y, batch, rows, cols);
 #endif
+}
+
+static void mt_mm_slice_fn(void *ctx, int tid, int begin, int end){
+    (void)tid; (void)begin; (void)end;
+    mt_mm_worker_range((mt_mm_task *)ctx);
+}
+
+typedef struct { mt_mm_task a, b; } mt_pair_ctx;
+
+typedef struct { int nj; mt_mm_task t[4]; } mt_multi_ctx;
+
+static void mt_multi_slice(void *ctx, int tid, int begin, int end){
+    (void)tid; (void)begin; (void)end;
+    mt_multi_ctx *p = (mt_multi_ctx *)ctx;
+    for(int i = 0; i < p->nj; i++) mt_mm_worker_range(&p->t[i]);
+}
+
+int mt_ref_matmul_multi(const mt_mm_job *jobs, int nj, const float *X, int batch){
+    if(!jobs || nj < 1 || nj > 3 || !X || batch <= 0) return -1;
+    int cols = jobs[0].cols;
+    if(cols <= 0) return -1;
+    for(int i = 0; i < nj; i++){
+        if(!jobs[i].W || !jobs[i].Y || jobs[i].cols != cols || jobs[i].rows <= 0) return -1;
+        int b = mt_type_blck(jobs[i].type);
+        if(b != 32 && b != 256) return -1;
+    }
+    const block_q8_K *ak[3] = {NULL, NULL, NULL};
+    const block_q8_0 *a0[3] = {NULL, NULL, NULL};
+    int alias_k = -1, alias_0 = -1;
+    for(int i = 0; i < nj; i++){
+        int blck = mt_type_blck(jobs[i].type);
+        int nblk = cols / blck;
+        if(blck == 256){
+            if(alias_k >= 0){ ak[i] = ak[alias_k]; continue; }
+            ak[i] = malloc((size_t)batch * nblk * sizeof(block_q8_K));
+            if(!ak[i]) goto fail;
+            for(int b=0;b<batch;b++) mt_quantize_row_q8_K(X + (size_t)b*cols, (block_q8_K*)ak[i] + (size_t)b*nblk, cols);
+            alias_k = i;
+        } else {
+            if(alias_0 >= 0){ a0[i] = a0[alias_0]; continue; }
+            a0[i] = malloc((size_t)batch * nblk * sizeof(block_q8_0));
+            if(!a0[i]) goto fail;
+            for(int b=0;b<batch;b++) mt_quantize_row_q8_0(X + (size_t)b*cols, (block_q8_0*)a0[i] + (size_t)b*nblk, cols);
+            alias_0 = i;
+        }
+    }
+    mt_pool_init(g_want_threads);
+    int nt = g_want_threads;
+    if(nt < 1) nt = 1;
+    if(nt > g_nworkers + 1) nt = g_nworkers + 1;
+    int maxrows = 0;
+    for(int i = 0; i < nj; i++) if(jobs[i].rows > maxrows) maxrows = jobs[i].rows;
+    if(nt > maxrows) nt = maxrows;
+    mt_multi_ctx ctx[MT_MAX_WORKERS];
+    mt_mv_task tasks[MT_MAX_WORKERS];
+    memset(ctx, 0, sizeof(ctx));
+    memset(tasks, 0, sizeof(tasks));
+    int reals[MT_MAX_WORKERS];
+    int real_n = 0;
+    for(int i = 0; i < nt; i++){
+        ctx[i].nj = nj;
+        int ok = 0;
+        for(int j = 0; j < nj; j++){
+            int blck = mt_type_blck(jobs[j].type);
+            int nblk = cols / blck;
+            int per = jobs[j].rows / nt, rem = jobs[j].rows % nt;
+            int st = 0;
+            for(int q2 = 0; q2 < i; q2++) st += per + (q2 < rem ? 1 : 0);
+            int cnt = per + (i < rem ? 1 : 0);
+            mt_mm_task *t = &ctx[i].t[j];
+            t->W = jobs[j].W; t->type = jobs[j].type; t->X = X; t->Y = jobs[j].Y;
+            t->b_start = 0; t->b_end = batch;
+            t->r_start = st; t->r_end = st + cnt;
+            t->rows = jobs[j].rows; t->cols = cols;
+            t->blck = blck; t->tsz = mt_type_size(jobs[j].type); t->nblk = nblk;
+            t->ak = ak[j]; t->a0 = a0[j];
+            if(cnt > 0) ok = 1;
+        }
+        if(ok){
+            tasks[real_n].gfn = mt_multi_slice;
+            tasks[real_n].gctx = &ctx[i];
+            tasks[real_n].gbegin = i;
+            tasks[real_n].gend = i + 1;
+            reals[real_n] = i;
+            real_n++;
+        }
+    }
+    if(real_n > 0) mt_pool_run(tasks, real_n);
+    for(int i = 0; i < nj; i++){
+        if(ak[i] && (alias_k < 0 || i == alias_k)) { if(i == alias_k) free((void*)ak[i]); }
+    }
+    for(int i = 0; i < nj; i++){
+        if(a0[i] && (alias_0 < 0 || i == alias_0)) { if(i == alias_0) free((void*)a0[i]); }
+    }
+    return 0;
+fail:
+    for(int i = 0; i < nj; i++) if(i == alias_k) free((void*)ak[i]);
+    for(int i = 0; i < nj; i++) if(i == alias_0) free((void*)a0[i]);
+    return -1;
+}
+
+
+static void mt_pair_slice(void *ctx, int tid, int begin, int end){
+    (void)tid; (void)begin; (void)end;
+    mt_pair_ctx *p = (mt_pair_ctx *)ctx;
+    mt_mm_worker_range(&p->a);
+    mt_mm_worker_range(&p->b);
+}
+
+int mt_ref_matmul_pair(const void *W1, const void *W2, unsigned type,
+                       const float *X, float *Y1, float *Y2,
+                       int batch, int rows, int cols){
+    if(batch <= 0 || rows <= 0 || cols <= 0) return -1;
+    if(!W1 || !W2 || !X || !Y1 || !Y2) return -1;
+    int blck = mt_type_blck(type);
+    int tsz  = mt_type_size(type);
+    if(blck <= 0 || tsz <= 0 || cols % blck != 0) return -1;
+    int nblk = cols / blck;
+    const block_q8_K *ak = NULL;
+    const block_q8_0 *a0 = NULL;
+    if(blck == 256){
+        ak = malloc((size_t)batch * nblk * sizeof(block_q8_K));
+        if(!ak) return -1;
+        for(int b=0;b<batch;b++) mt_quantize_row_q8_K(X + (size_t)b*cols, ak + (size_t)b*nblk, cols);
+    } else if(blck == 32){
+        a0 = malloc((size_t)batch * nblk * sizeof(block_q8_0));
+        if(!a0) return -1;
+        for(int b=0;b<batch;b++) mt_quantize_row_q8_0(X + (size_t)b*cols, a0 + (size_t)b*nblk, cols);
+    }
+    mt_pool_init(g_want_threads);
+    int nt = g_want_threads;
+    if(nt < 1) nt = 1;
+    if(rows < nt) nt = rows;
+    if(nt > g_nworkers + 1) nt = g_nworkers + 1;
+    int cnts_[MT_MAX_WORKERS];
+    mt_split_rows(rows, nt, cnts_);
+    mt_pair_ctx ctx[MT_MAX_WORKERS];
+    mt_mv_task tasks[MT_MAX_WORKERS];
+    memset(ctx, 0, sizeof(ctx));
+    memset(tasks, 0, sizeof(tasks));
+    int start = 0;
+    for(int i=0;i<nt;i++){
+        int cnt = cnts_[i];
+        ctx[i].a.W = W1; ctx[i].a.type = type; ctx[i].a.X = X; ctx[i].a.Y = Y1;
+        ctx[i].a.b_start = 0; ctx[i].a.b_end = batch;
+        ctx[i].a.r_start = start; ctx[i].a.r_end = start + cnt;
+        ctx[i].a.rows = rows; ctx[i].a.cols = cols;
+        ctx[i].a.blck = blck; ctx[i].a.tsz = tsz; ctx[i].a.nblk = nblk;
+        ctx[i].a.ak = ak; ctx[i].a.a0 = a0;
+        ctx[i].b.W = W2; ctx[i].b.type = type; ctx[i].b.X = X; ctx[i].b.Y = Y2;
+        ctx[i].b.b_start = 0; ctx[i].b.b_end = batch;
+        ctx[i].b.r_start = start; ctx[i].b.r_end = start + cnt;
+        ctx[i].b.rows = rows; ctx[i].b.cols = cols;
+        ctx[i].b.blck = blck; ctx[i].b.tsz = tsz; ctx[i].b.nblk = nblk;
+        ctx[i].b.ak = ak; ctx[i].b.a0 = a0;
+        tasks[i].gfn = mt_pair_slice;
+        tasks[i].gctx = &ctx[i];
+        tasks[i].gbegin = i;
+        tasks[i].gend = i + 1;
+        start += cnt;
+    }
+    mt_pool_run(tasks, nt);
+    free(ak); free(a0);
+    return 0;
 }
 
 static void mt_warm_body(void *ctx, int tid, int begin, int end){

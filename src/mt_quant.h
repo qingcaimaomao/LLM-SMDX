@@ -254,11 +254,40 @@ float mt_vec_dot_q8_0_q8_0(const block_q8_0 *w, const block_q8_0 *a, int nb);
 int   mt_x86_avx2(void);
 
 int   mt_dequant_row_x86(unsigned type, const void *src, float *dst, int64_t n);
+int   mt_silu_x86(float *x, int n);
+int   mt_mul_x86(float *a, const float *b, int n);
 extern int (*mt_dequant_row_x86_hook)(unsigned type, const void *src, float *dst, int64_t n);
 
-int   mt_mm_multi_row(unsigned type, const void *wrow,
+int   mt_k16_ok(void);
+void  mt_k16_build_q4(const void *w, int rowstride, int nblk, uint8_t *q, float *sc);
+void  mt_k16_build_q6(const void *w, int rowstride, int nblk, uint8_t *q, float *sc);
+void  mt_k16_build_q8(const void *w, int rowstride, int nblk, uint8_t *q, float *sc);
+int   mt_k16_row4(unsigned type, const uint8_t *q, const float *sc,
+                  const block_q8_K *const *av, int nq, int nblk, float *out);
+int   mt_x8_ok(void);
+void  mt_x8_build(unsigned type, const void *w, int nb, uint8_t *q);
+void  mt_x8_scales(unsigned type, const void *w, int nb, float *sc);
+int   mt_x8_row_k(unsigned type, const uint8_t *qx, const void *w, const float *scb, const void *const *av, int nq, int nb, float *out);
+int   mt_mm_multi_row_k(unsigned type, const void *wrow,
+                        const block_q8_K *const *av, int nq, int nblk, float *out);
+typedef struct {
+    const void *W;
+    unsigned type;
+    float *Y;
+    int rows, cols;
+} mt_mm_job;
+
+int   mt_ref_matmul_multi(const mt_mm_job *jobs, int nj, const float *X, int batch);
+int   mt_ref_matmul_pair(const void *W1, const void *W2, unsigned type,
+                        const float *X, float *Y1, float *Y2,
+                        int batch, int rows, int cols);
+int   mt_mm_multi_row(unsigned type, const void *wrow, 
                       const block_q8_0 *const *av, const float *asc,
                       int nq, int nblk, float *out);
+int   mt_q4v_row(const void *wrow, const block_q8_K *const *av, int nq, int nb, float *out);
+void *mt_q5v_prepare(const block_q8_0 *const *av, const float *asc, int nq, int nblk);
+int   mt_q5v_rows(void *h, const void *wrow, float *out);
+void  mt_q5v_free(void *h);
 float mt_vec_dot_q4_K_q8_K_avx2(const block_q4_K *w, const block_q8_K *a, int nb);
 float mt_vec_dot_q6_K_q8_K_avx2(const block_q6_K *w, const block_q8_K *a, int nb);
 float mt_vec_dot_q8_0_q8_0_avx2(const block_q8_0 *w, const block_q8_0 *a, int nb);
@@ -269,3 +298,4 @@ float mt_dot_f32_neon(const float *a, const float *b, int n);
 int   mt_arm_hw_dotprod(void);
 
 #endif
+float mt_dotf_avx2(const float *a, const float *b, int n);

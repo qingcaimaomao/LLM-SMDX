@@ -82,6 +82,7 @@ void mt_args_help(void){
         "  " MT_O "-Rr" MT_R " <4bit|5bit>  Q5_0 权重重排精度                         " MT_D "[default 5bit]" MT_R "\n"
         "               " MT_D "4bit 少读约 1/4 字节，但会改变数值（重新量化）" MT_R "\n"
         "  " MT_O "-Rrffn" MT_R " <4bit|5bit>  ffn_down(Q6_K) 是否也压 int4            " MT_D "[default 5bit]" MT_R "\n"
+        "  " MT_O "-Rq" MT_R " <8bit|off>  Q4_K/Q6_K 展宽为 1 字节/值走 VNNI          " MT_D "[default off]" MT_R "\n"
         "               " MT_D "4bit 让 prefill 的 down 段用 4 token x 4 行内核；会改数值" MT_R "\n"
         "  " MT_O "-dev" MT_R "           print kv_check / prefill / profile timings\n"
         "  " MT_O "-v" MT_R "             verbose output\n"
@@ -133,6 +134,13 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
             if(!strcmp(v,"4bit")||!strcmp(v,"4")) a->rr_ffn = 4;
             else if(!strcmp(v,"5bit")||!strcmp(v,"5")) a->rr_ffn = 5;
             else { fprintf(stderr,"-Rrffn must be 4bit or 5bit, got: %s\n", v); return -1; }
+            continue;
+        }
+        if(!strcmp(k,"-Rq") && i+1<argc){
+            const char *v = argv[++i];
+            if(!strcmp(v,"8bit")||!strcmp(v,"8")) a->rq_x8 = 1;
+            else if(!strcmp(v,"off")||!strcmp(v,"0")) a->rq_x8 = 0;
+            else { fprintf(stderr,"-Rq must be 8bit or off, got: %s\n", v); return -1; }
             continue;
         }
         if(!strcmp(k,"-Rr") && i+1<argc){

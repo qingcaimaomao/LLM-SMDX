@@ -1170,6 +1170,19 @@ static int tensor_shape2(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int
     return tensor_file_bounds(f, ti, nbytes);
 }
 
+void mt_forward_k16_prebuild(mt_gguf_file *f, int n_layer, int n_embd, int n_ff){
+    if(!mt_k16_ok()) return;
+    for(int l = 0; l < n_layer; l++){
+        char nm[64];
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", l);
+        mt_gguf_tensor_info *ti = mt_gguf_find_tensor(f, nm);
+        if(!ti || (ti->type != MT_GGML_TYPE_Q4_K && ti->type != MT_GGML_TYPE_Q6_K)) continue;
+        if(tensor_shape2(f, ti, n_embd, n_ff) != 0) continue;
+        const uint8_t *W = mt_gguf_tensor_data(f, ti);
+        if(W) mt_ref_k16_warm(W, ti->type, n_embd, n_ff / 256);
+    }
+}
+
 static int mt_matvec_tensor(mt_gguf_file *f, const char *name,
                             const float *x, float *y, int rows, int cols){
     mt_gguf_tensor_info *ti = mt_gguf_find_tensor(f, name);
@@ -2162,16 +2175,18 @@ static int mt_bmm(mt_gguf_file *f, mt_gguf_tensor_info *ti,
        ti->dims[0] == (uint64_t)cols && ti->dims[1] == (uint64_t)rows){
         const uint8_t *b4; size_t g4;
         if(mt_q4r4_get(f, ti, rows, cols, &b4, &g4) == 0 &&
-           mt_ref_matmul_int4(b4, g4, X, Y, batch, rows, cols) == 0)
+           mt_ref_matmul_int4(b4, g4, X, Y, batch, rows, cols) == 0){
             return 0;
+        }
     }
 
     if(ti && ti->type == MT_GGML_TYPE_Q6_K && batch >= 4 && mt_rr_ffn_on() &&
        ti->n_dims == 2 && ti->dims[0] == (uint64_t)cols && ti->dims[1] == (uint64_t)rows){
         const uint8_t *b4; size_t g4;
         if(mt_ffn4_get(f, ti, rows, cols, &b4, &g4) == 0 &&
-           mt_ref_matmul_int4(b4, g4, X, Y, batch, rows, cols) == 0)
+           mt_ref_matmul_int4(b4, g4, X, Y, batch, rows, cols) == 0){
             return 0;
+        }
     }
 
     { static int blk_env = -1;
@@ -2186,6 +2201,21 @@ static int mt_bmm(mt_gguf_file *f, mt_gguf_tensor_info *ti,
          mt_ref_matmul_blk(mt_gguf_tensor_data(f, ti), ti->type, X, Y, batch, rows, cols) == 0)
           return 0; }
     return mt_ref_matmul(mt_gguf_tensor_data(f, ti), ti->type, X, Y, batch, rows, cols);
+}
+
+static int mt_bmm_pair(mt_gguf_file *f, mt_gguf_tensor_info *t1, mt_gguf_tensor_info *t2,
+                       const float *X, float *Y1, float *Y2, int batch, int rows, int cols){
+    if(!t1 || !t2) return -1;
+    if(t1->type != t2->type) return -1;
+    unsigned ty = t1->type;
+    if(ty != MT_GGML_TYPE_Q5_0 && ty != MT_GGML_TYPE_Q8_0 &&
+       ty != MT_GGML_TYPE_Q4_K && ty != MT_GGML_TYPE_Q6_K) return -1;
+    if(batch < 2) return -1;
+    if(t1->n_dims != 2 || t2->n_dims != 2) return -1;
+    if(t1->dims[0] != (uint64_t)cols || t1->dims[1] != (uint64_t)rows) return -1;
+    if(t2->dims[0] != (uint64_t)cols || t2->dims[1] != (uint64_t)rows) return -1;
+    return mt_ref_matmul_pair(mt_gguf_tensor_data(f,t1), mt_gguf_tensor_data(f,t2),
+                              ty, X, Y1, Y2, batch, rows, cols);
 }
 
 static float *mt_forward_batch_hybrid(mt_gguf_file *f, const mt_cfg *cfg,
@@ -2422,11 +2452,15 @@ static float *mt_forward_batch_hybrid(mt_gguf_file *f, const mt_cfg *cfg,
           for(int b=0;b<n;b++) mt_ref_rms_norm(H+(size_t)b*n_embd, X+(size_t)b*n_embd, w, n_embd, cfg->rms_eps);
           free(w); }
         { snprintf(nm,sizeof(nm),"blk.%d.ffn_gate.weight",l);
-          mt_gguf_tensor_info *ti = mt_gguf_find_tensor(f,nm); if(!ti) goto fail;
-          if(mt_bmm(f, ti, H, FF, n, n_ff, n_embd) != 0) goto fail; }
-        { snprintf(nm,sizeof(nm),"blk.%d.ffn_up.weight",l);
-          mt_gguf_tensor_info *ti = mt_gguf_find_tensor(f,nm); if(!ti) goto fail;
-          if(mt_bmm(f, ti, H, FU, n, n_ff, n_embd) != 0) goto fail; }
+          mt_gguf_tensor_info *tg2 = mt_gguf_find_tensor(f,nm); if(!tg2) goto fail;
+          snprintf(nm,sizeof(nm),"blk.%d.ffn_up.weight",l);
+          mt_gguf_tensor_info *tu2 = mt_gguf_find_tensor(f,nm); if(!tu2) goto fail;
+          if(tensor_shape2(f, tg2, n_ff, n_embd) != 0 ||
+             tensor_shape2(f, tu2, n_ff, n_embd) != 0) goto fail;
+          if(getenv("MT_NO_PAIR") == NULL && mt_bmm_pair(f, tg2, tu2, H, FF, FU, n, n_ff, n_embd) != 0){
+              if(mt_bmm(f, tg2, H, FF, n, n_ff, n_embd) != 0) goto fail;
+              if(mt_bmm(f, tu2, H, FU, n, n_ff, n_embd) != 0) goto fail;
+          } }
         if((size_t)n*n_ff > (size_t)INT_MAX) goto fail;
         mt_ref_silu(FF, (int)((size_t)n*n_ff));
         for(size_t i2=0;i2<(size_t)n*n_ff;i2++) FF[i2] *= FU[i2];
@@ -2531,22 +2565,28 @@ float *mt_forward_batch(mt_gguf_file *f, const mt_cfg *cfg,
         mt_gguf_tensor_info *tq = mt_gguf_find_tensor(f,nm);
         const uint8_t *Wq = tq ? mt_gguf_tensor_data(f,tq) : NULL;
         if(!Wq){ fprintf(stderr,"[batch] tensor_data %s fail\n", nm); goto fail; }
-        if(tensor_shape2(f, tq, q_dim, n_embd) != 0 ||
-           mt_bmm(f, tq, H, Q, n, q_dim, n_embd) != 0) goto fail;
+        if(tensor_shape2(f, tq, q_dim, n_embd) != 0) goto fail;
 
         snprintf(nm,sizeof(nm),"blk.%d.attn_k.weight",l);
         mt_gguf_tensor_info *tk = mt_gguf_find_tensor(f,nm);
         const uint8_t *Wk = tk ? mt_gguf_tensor_data(f,tk) : NULL;
         if(!Wk){ fprintf(stderr,"[batch] tensor_data %s fail\n", nm); goto fail; }
-        if(tensor_shape2(f, tk, kv_dim, n_embd) != 0 ||
-           mt_bmm(f, tk, H, K, n, kv_dim, n_embd) != 0) goto fail;
+        if(tensor_shape2(f, tk, kv_dim, n_embd) != 0) goto fail;
 
         snprintf(nm,sizeof(nm),"blk.%d.attn_v.weight",l);
         mt_gguf_tensor_info *tv = mt_gguf_find_tensor(f,nm);
         const uint8_t *Wv = tv ? mt_gguf_tensor_data(f,tv) : NULL;
         if(!Wv){ fprintf(stderr,"[batch] tensor_data %s fail\n", nm); goto fail; }
-        if(tensor_shape2(f, tv, kv_dim, n_embd) != 0 ||
-           mt_bmm(f, tv, H, V, n, kv_dim, n_embd) != 0) goto fail;
+        if(tensor_shape2(f, tv, kv_dim, n_embd) != 0) goto fail;
+        { mt_mm_job _j[3];
+          _j[0].W = Wq; _j[0].type = tq->type; _j[0].Y = Q; _j[0].rows = q_dim;  _j[0].cols = n_embd;
+          _j[1].W = Wk; _j[1].type = tk->type; _j[1].Y = K; _j[1].rows = kv_dim; _j[1].cols = n_embd;
+          _j[2].W = Wv; _j[2].type = tv->type; _j[2].Y = V; _j[2].rows = kv_dim; _j[2].cols = n_embd;
+          if(n < 2 || mt_ref_matmul_multi(_j, 3, H, n) != 0){
+              if(mt_bmm(f, tq, H, Q, n, q_dim, n_embd) != 0) goto fail;
+              if(mt_bmm(f, tk, H, K, n, kv_dim, n_embd) != 0) goto fail;
+              if(mt_bmm(f, tv, H, V, n, kv_dim, n_embd) != 0) goto fail;
+          } }
         { double _p1 = _dp_ms(); g_dp[0] += _p1 - _p0; _p0 = _p1; }
 
         snprintf(nm,sizeof(nm),"blk.%d.attn_q.bias",l);
@@ -2616,7 +2656,9 @@ float *mt_forward_batch(mt_gguf_file *f, const mt_cfg *cfg,
            mt_bmm(f, tu, H, U, n, n_ff, n_embd) != 0) goto fail;
         { double _q1 = _dp_ms(); g_fs[1] += _q1 - _q0; _q0 = _q1; }
 
-        for(size_t i2=0;i2<(size_t)n*n_ff;i2++) G[i2] = (G[i2]/(1.0f+expf(-G[i2]))) * U[i2];
+        mt_ref_silu(G, (int)((size_t)n*n_ff));
+        if(mt_mul_x86(G, U, (int)((size_t)n*n_ff)) != 0)
+            for(size_t i2=0;i2<(size_t)n*n_ff;i2++) G[i2] *= U[i2];
         { double _q1 = _dp_ms(); g_fs[2] += _q1 - _q0; _q0 = _q1; }
 
         snprintf(nm,sizeof(nm),"blk.%d.ffn_down.weight",l);
