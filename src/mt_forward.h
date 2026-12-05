@@ -27,6 +27,7 @@ typedef struct {
 
 int mt_cfg_read(mt_gguf_file *f, mt_cfg *cfg);
 void mt_forward_k16_prebuild(mt_gguf_file *f, int n_layer, int n_embd, int n_ff);
+void mt_forward_i8_prebuild(mt_gguf_file *f, int n_layer, int n_embd, int n_ff);
 
 float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
                       int token_id, int pos,

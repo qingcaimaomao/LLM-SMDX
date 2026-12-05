@@ -1,4 +1,5 @@
 #include "mt_mtmd.h"
+#include "mt_dx.h"
 #include "mt_zip.h"
 #include "mt_quant.h"
 #include "mt_log.h"
@@ -318,8 +319,9 @@ fail:
 }
 
 /* 我觉得.mtmd格式是最烂的东西 */
+/* 这下好了，又多了个什么dx量化格式 */
 
-int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
+int mt_mtmd_pack(const char *gguf_path, const char *out_path, int dxa, int dxb, int verbose){
     mt_gguf_file *f = mt_gguf_open(gguf_path, 1);
     if(!f){ mt_log_emit("[mtmd] cannot open %s\n", gguf_path); return -1; }
 
@@ -334,7 +336,8 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
     }
     int n = (int)f->tensor_count;
     mtml_entry *ent = (mtml_entry*)calloc((size_t)n, sizeof(mtml_entry));
-    if(!ent){ mt_gguf_close(f); return -1; }
+    uint8_t **qbuf = (uint8_t**)calloc((size_t)n, sizeof(uint8_t*));
+    if(!ent || !qbuf){ free(ent); free(qbuf); mt_gguf_close(f); return -1; }
     long total = 0;
     /* 咯咯咯，咯咯哒，咯咯哒！
        滚开你这只死鸡 */
@@ -372,6 +375,31 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
         ent[i].nbytes = (uint64_t)nb;
         ent[i].offset = (uint64_t)total;
         total += nb;
+        if(dxa >= 1 && dxa <= 16 && dxb >= 1 && dxb <= 16 &&
+           ti->n_dims == 2 && ent[i].ne[0] % MT_DX_BLK == 0){
+            int wa = dxa, wb = dxb;
+            if(dxa == 4 && dxb == 2 &&
+               (strstr(tn, "token_embd") || strstr(tn, "output.weight") ||
+                strstr(tn, "attn_v") || strstr(tn, "ffn_down"))){ wa = 4; wb = 4; }
+            uint32_t dxt = mt_dx_make(wa, wb);
+            long dnb = mt_mtml_nbytes(dxt, 2, ent[i].ne);
+            if(dnb > 0){
+                uint64_t dbase = f->data_section_offset;
+                if(ti->offset <= f->file_size - dbase &&
+                   (uint64_t)dnb <= f->file_size - dbase - ti->offset){
+                    uint8_t *qb = mt_dx_quantize_tensor(f->data_base + ti->offset, ti->type,
+                                                        (int)ent[i].ne[1], (int)ent[i].ne[0],
+                                                        wa, wb);
+                    if(qb){
+                        qbuf[i] = qb;
+                        ent[i].type = dxt;
+                        ent[i].nbytes = (uint64_t)dnb;
+                        total = total - nb + dnb;
+                        nb = dnb;
+                    }
+                }
+            }
+        }
     }
 
      
@@ -468,7 +496,7 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
             mt_log_emit("[mtmd] tensor out of range: %s\n", ti->name);
             mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
         }
-        const uint8_t *src = f->data_base + ti->offset;    
+        const uint8_t *src = qbuf[i] ? qbuf[i] : (f->data_base + ti->offset);
         if(mt_zip_stream_write(z, src, (size_t)ent[i].nbytes) != 0){
             mt_log_emit("[mtmd] tensor copy fail: %s\n", ti->name);
             mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
@@ -491,6 +519,10 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose){
                 n, (double)total / 1048576.0, hdr_len);
     }
 
+    if(qbuf){
+        for(int i = 0; i < n; i++) free(qbuf[i]);
+        free(qbuf);
+    }
     free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent);
     mt_gguf_close(f);
     return 0;
@@ -511,7 +543,7 @@ static int try_layout(const uint8_t *ml, uint32_t n, int ent, int nl){
         if(!seen_nul) return 0;
         uint32_t ty = r32(e + nl);
         uint32_t nd = r32(e + nl + 4);
-        if(ty > 41) return 0;
+        if(ty > 41 && !mt_dx_is(ty)) return 0;
         if(nd < 1 || nd > 4) return 0;
     }
     return 1;

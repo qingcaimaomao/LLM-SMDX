@@ -2,6 +2,9 @@
 #if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
 #include <arm_neon.h>
 #endif
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include "mt_log.h"
@@ -18,6 +21,7 @@ static double _ms_now(void){
 }
 
 #include "mt_quant.h"
+#include "mt_dx.h"
 #include "mt_neon.h"
 #include <time.h>
 static struct { double ms[64]; long n[64]; } g_prof;
@@ -781,6 +785,54 @@ typedef struct {
 } mt_attn_slice;
 
 
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx2,fma")))
+static void mt_attn_avx2_acc(const float *V, int n_kv_heads, int kvh, int hd,
+                             int n_kv, const float *scores, float *o){
+    int d0 = 0;
+    for(; d0 + 63 < hd; d0 += 64){
+        __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
+        __m256 c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+        __m256 c4 = _mm256_setzero_ps(), c5 = _mm256_setzero_ps();
+        __m256 c6 = _mm256_setzero_ps(), c7 = _mm256_setzero_ps();
+        for(int i = 0; i < n_kv; i++){
+            const float *vv = V + ((size_t)i * n_kv_heads + kvh) * hd + d0;
+            __m256 a = _mm256_set1_ps(scores[i]);
+            c0 = _mm256_fmadd_ps(a, _mm256_loadu_ps(vv +  0), c0);
+            c1 = _mm256_fmadd_ps(a, _mm256_loadu_ps(vv +  8), c1);
+            c2 = _mm256_fmadd_ps(a, _mm256_loadu_ps(vv + 16), c2);
+            c3 = _mm256_fmadd_ps(a, _mm256_loadu_ps(vv + 24), c3);
+            c4 = _mm256_fmadd_ps(a, _mm256_loadu_ps(vv + 32), c4);
+            c5 = _mm256_fmadd_ps(a, _mm256_loadu_ps(vv + 40), c5);
+            c6 = _mm256_fmadd_ps(a, _mm256_loadu_ps(vv + 48), c6);
+            c7 = _mm256_fmadd_ps(a, _mm256_loadu_ps(vv + 56), c7);
+        }
+        _mm256_storeu_ps(o + d0 +  0, c0);
+        _mm256_storeu_ps(o + d0 +  8, c1);
+        _mm256_storeu_ps(o + d0 + 16, c2);
+        _mm256_storeu_ps(o + d0 + 24, c3);
+        _mm256_storeu_ps(o + d0 + 32, c4);
+        _mm256_storeu_ps(o + d0 + 40, c5);
+        _mm256_storeu_ps(o + d0 + 48, c6);
+        _mm256_storeu_ps(o + d0 + 56, c7);
+    }
+    for(; d0 + 7 < hd; d0 += 8){
+        __m256 c0 = _mm256_setzero_ps();
+        for(int i = 0; i < n_kv; i++){
+            const float *vv = V + ((size_t)i * n_kv_heads + kvh) * hd + d0;
+            c0 = _mm256_fmadd_ps(_mm256_set1_ps(scores[i]), _mm256_loadu_ps(vv), c0);
+        }
+        _mm256_storeu_ps(o + d0, c0);
+    }
+    for(; d0 < hd; d0++){
+        float s = 0.f;
+        for(int i = 0; i < n_kv; i++)
+            s += scores[i] * V[((size_t)i * n_kv_heads + kvh) * hd + d0];
+        o[d0] = s;
+    }
+}
+#endif
+
 static void mt_attn_run_slice(const mt_attn_slice *j){
     const int hd = j->head_dim;
     float *scores = (float*)malloc((size_t)j->n_kv * sizeof(float));
@@ -857,6 +909,9 @@ static void mt_attn_run_slice(const mt_attn_slice *j){
             }
         }
 #else
+        if(mt_x86_avx2()){
+            mt_attn_avx2_acc(j->V, j->n_kv_heads, kvh, hd, j->n_kv, scores, o);
+        } else {
         for(int d=0; d<hd; d++) o[d] = 0;
         for(int i=0; i < j->n_kv; i++){
             const float *vv = j->V + ((size_t)i*j->n_kv_heads + kvh)*hd;
@@ -867,6 +922,7 @@ static void mt_attn_run_slice(const mt_attn_slice *j){
                 o[d+2] += a*vv[d+2]; o[d+3] += a*vv[d+3];
             }
             for(; d < hd; d++) o[d] += a*vv[d];
+        }
         }
 #endif
     }
@@ -1048,6 +1104,24 @@ int mt_ref_attention(const float *Q, const float *K, const float *V, float *out,
     return err ? -1 : 0;
 }
 
+static int mt_act_q8k_pad(const float *X, int batch, int cols, int stride, block_q8_K *ak){
+    int nk = (cols + QK_K - 1) / QK_K;
+    for(int b = 0; b < batch; b++){
+        const float *x = X + (size_t)b * cols;
+        block_q8_K *dst = ak + (size_t)b * stride;
+        if(cols % QK_K == 0){ mt_quantize_row_q8_K(x, dst, cols); continue; }
+        float tmp[QK_K];
+        for(int k = 0; k < nk; k++){
+            int n = cols - k * QK_K;
+            if(n > QK_K) n = QK_K;
+            memcpy(tmp, x + (size_t)k * QK_K, (size_t)n * sizeof(float));
+            if(n < QK_K) memset(tmp + n, 0, (size_t)(QK_K - n) * sizeof(float));
+            mt_quantize_row_q8_K(tmp, dst + k, QK_K);
+        }
+    }
+    return 0;
+}
+
 float vec_dot_dispatch(const uint8_t *row, unsigned type,
                               const block_q8_K *a_k, const block_q8_0 *a_0,
                               int nblk){
@@ -1095,7 +1169,9 @@ float vec_dot_dispatch(const uint8_t *row, unsigned type,
     case MT_GGML_TYPE_Q4_0_PACKED:
         return mt_vec_dot_q4_0_q8_0_packed(row,
                    (const uint16_t*)(row + (size_t)nblk * 16), a_0, nblk);
-    default: return 0;
+    default:
+        if(mt_dx_is(type)) return mt_dx_dot(type, row, a_k, nblk);
+        return 0;
     }
 }
 
@@ -1297,6 +1373,16 @@ static int mt_matvec_quant_q8(const void *W, unsigned type,
         }
         a_k = c_k;
         mt_quantize_row_q8_K(x, a_k, cols);
+    } else if(mt_dx_is(type)){
+        static __thread block_q8_K *d_k = NULL; static __thread int d_k_n = 0;
+        int need = cols / blck;
+        if(d_k_n < need){
+            block_q8_K *p2 = realloc(d_k, (size_t)need * sizeof(block_q8_K));
+            if(!p2) return -1;
+            d_k = p2; d_k_n = need;
+        }
+        a_k = d_k;
+        mt_act_q8k_pad(x, 1, cols, need, a_k);
     } else if(blck == 32){
         static __thread block_q8_0 *c_0 = NULL; static __thread int c_0_n = 0;
         int need = cols / 32;
@@ -1491,9 +1577,397 @@ static const mt_x8ent *mt_x8_get(const void *W, unsigned type, int rows, int nbl
     return &g_x8[g_x8n++];
 }
 
+static void mt_i8_free_all(void);
+
 void mt_x8_free_all(void){
     for(int i = 0; i < g_x8n; i++){ free(g_x8[i].q); free(g_x8[i].sc); }
     free(g_x8); g_x8 = NULL; g_x8n = g_x8cap = 0;
+    mt_i8_free_all();
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define MT_I8_ATTR __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma")))
+
+typedef struct {
+    const void *key;
+    unsigned type;
+    int rows, cols;
+    int8_t *w;
+    float *sc;
+    int32_t *wsum;
+} mt_i8ent;
+
+static mt_i8ent *g_i8 = NULL;
+static int g_i8n = 0, g_i8cap = 0;
+
+static int mt_i8_ok(void){
+    static int c = -1;
+    if(!mt_x86_avx2()) return 0;
+    if(c < 0){
+        const char *e = getenv("MT_I8");
+        int want = e ? atoi(e) : 1;
+        c = (want && __builtin_cpu_supports("avx512f") &&
+             __builtin_cpu_supports("avx512bw") &&
+             __builtin_cpu_supports("avx512vl") &&
+             __builtin_cpu_supports("avx512vnni")) ? 1 : 0;
+    }
+    return c;
+}
+
+static void mt_i8_free_all(void);
+
+MT_I8_ATTR static void mt_i8_pack_row(const float *x, int8_t *q, int cols,
+                                      float *sc, int32_t *wsum){
+    const __m512i sign = _mm512_set1_epi32((int)0x80000000u);
+    __m512 mx = _mm512_setzero_ps();
+    int c = 0;
+    for(; c + 16 <= cols; c += 16){
+        __m512 v = _mm512_loadu_ps(x + c);
+        __m512 a = _mm512_castsi512_ps(_mm512_andnot_si512(sign, _mm512_castps_si512(v)));
+        mx = _mm512_max_ps(mx, a);
+    }
+    float m = _mm512_reduce_max_ps(mx);
+    for(; c < cols; c++){
+        float a = fabsf(x[c]);
+        if(a > m) m = a;
+    }
+    float s = m > 0.f ? m / 127.f : 1.f;
+    __m512 vs = _mm512_set1_ps(1.f / s);
+    int32_t sum = 0;
+    c = 0;
+    for(; c + 16 <= cols; c += 16){
+        __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + c), vs);
+        __m512i i = _mm512_cvtps_epi32(v);
+        i = _mm512_max_epi32(i, _mm512_set1_epi32(-127));
+        i = _mm512_min_epi32(i, _mm512_set1_epi32(127));
+        _mm_storeu_si128((__m128i *)(q + c), _mm512_cvtsepi32_epi8(i));
+        sum += _mm512_reduce_add_epi32(i);
+    }
+    for(; c < cols; c++){
+        int v = (int)lrintf(x[c] / s);
+        if(v > 127) v = 127;
+        if(v < -127) v = -127;
+        q[c] = (int8_t)v;
+        sum += v;
+    }
+    *sc = s;
+    *wsum = sum;
+}
+
+typedef struct {
+    const uint8_t *base;
+    size_t rb;
+    unsigned type;
+    int cols;
+    int8_t *qw;
+    float *sc;
+    int32_t *ws;
+} mt_i8bld;
+
+static void mt_i8_build_range(void *ctx, int tid, int b0, int b1){
+    (void)tid;
+    mt_i8bld *b = (mt_i8bld *)ctx;
+    float *row = (float *)malloc((size_t)b->cols * sizeof(float));
+    if(!row) return;
+    for(int r = b0; r < b1; r++){
+        mt_dequantize_row(b->type, b->base + (size_t)r * b->rb, row, b->cols);
+        mt_i8_pack_row(row, b->qw + (size_t)r * (size_t)b->cols, b->cols, &b->sc[r], &b->ws[r]);
+    }
+    free(row);
+}
+
+static mt_i8ent *mt_i8_get(const void *W, unsigned type, int rows, int cols){
+    if(!mt_i8_ok() || !W || rows <= 0 || cols <= 0 || (cols & 63)) return NULL;
+    if(type != MT_GGML_TYPE_Q5_0 && type != MT_GGML_TYPE_Q8_0 &&
+       type != MT_GGML_TYPE_Q4_K && type != MT_GGML_TYPE_Q6_K &&
+       !mt_dx_is(type)) return NULL;
+    int blck = mt_type_blck(type), tsz = mt_type_size(type);
+    if(blck <= 0 || tsz <= 0 || cols % blck) return NULL;
+    if((size_t)rows * (size_t)cols > (size_t)96 * 1024 * 1024) return NULL;
+    for(int i = 0; i < g_i8n; i++)
+        if(g_i8[i].key == W && g_i8[i].type == type &&
+           g_i8[i].rows == rows && g_i8[i].cols == cols) return &g_i8[i];
+    int8_t  *qw = (int8_t *)malloc((size_t)rows * (size_t)cols);
+    float   *sc = (float *)malloc((size_t)rows * sizeof(float));
+    int32_t *ws = (int32_t *)malloc((size_t)rows * sizeof(int32_t));
+    if(!qw || !sc || !ws){ free(qw); free(sc); free(ws); return NULL; }
+    const uint8_t *base = (const uint8_t *)W;
+    size_t rb = (size_t)(cols / blck) * (size_t)tsz;
+    mt_i8bld bld = { base, rb, type, cols, qw, sc, ws };
+    mt_ref_parallel(mt_i8_build_range, &bld, rows);
+    if(g_i8n == g_i8cap){
+        int cap = g_i8cap ? g_i8cap * 2 : 8;
+        mt_i8ent *p = (mt_i8ent *)realloc(g_i8, (size_t)cap * sizeof(*p));
+        if(!p){ free(qw); free(sc); free(ws); return NULL; }
+        g_i8 = p;
+        g_i8cap = cap;
+    }
+    g_i8[g_i8n].key = W;
+    g_i8[g_i8n].type = type;
+    g_i8[g_i8n].rows = rows;
+    g_i8[g_i8n].cols = cols;
+    g_i8[g_i8n].w = qw;
+    g_i8[g_i8n].sc = sc;
+    g_i8[g_i8n].wsum = ws;
+    return &g_i8[g_i8n++];
+}
+
+int mt_ref_i8_warm(const void *W, unsigned type, int rows, int cols){
+    return mt_i8_get(W, type, rows, cols) ? 1 : 0;
+}
+
+static void mt_i8_free_all(void){
+    for(int i = 0; i < g_i8n; i++){ free(g_i8[i].w); free(g_i8[i].sc); free(g_i8[i].wsum); }
+    free(g_i8);
+    g_i8 = NULL;
+    g_i8n = g_i8cap = 0;
+}
+
+typedef struct { uint8_t *q; float *sc; int batch, cols; } mt_i8act;
+
+MT_I8_ATTR static void mt_i8_quant_row(const float *x, uint8_t *q, float *scale, int cols){
+    const __m512i sign = _mm512_set1_epi32((int)0x80000000u);
+    __m512 mx = _mm512_setzero_ps();
+    int c = 0;
+    for(; c + 16 <= cols; c += 16){
+        __m512 v = _mm512_loadu_ps(x + c);
+        __m512 a = _mm512_castsi512_ps(_mm512_andnot_si512(sign, _mm512_castps_si512(v)));
+        mx = _mm512_max_ps(mx, a);
+    }
+    float m = _mm512_reduce_max_ps(mx);
+    for(; c < cols; c++){
+        float a = fabsf(x[c]);
+        if(a > m) m = a;
+    }
+    float s = m > 0.f ? m / 127.f : 1.f;
+    __m512 vs = _mm512_set1_ps(1.f / s);
+    c = 0;
+    for(; c + 16 <= cols; c += 16){
+        __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + c), vs);
+        __m512i i = _mm512_add_epi32(_mm512_cvtps_epi32(v), _mm512_set1_epi32(128));
+        i = _mm512_max_epi32(i, _mm512_setzero_si512());
+        i = _mm512_min_epi32(i, _mm512_set1_epi32(255));
+        _mm_storeu_si128((__m128i *)(q + c), _mm512_cvtusepi32_epi8(i));
+    }
+    for(; c < cols; c++){
+        int v = (int)lrintf(x[c] / s) + 128;
+        if(v < 0) v = 0;
+        if(v > 255) v = 255;
+        q[c] = (uint8_t)v;
+    }
+    *scale = s;
+}
+
+MT_I8_ATTR static void mt_i8_rows(const mt_i8ent *e, const mt_i8act *a, float *Y,
+                                  int r0, int r1){
+    const int cols = e->cols, rows = e->rows, nb = a->batch;
+    int r = r0;
+    for(; r + 3 < r1; r += 4){
+        const int8_t *w0 = e->w + (size_t)r * cols;
+        const int8_t *w1 = w0 + cols;
+        const int8_t *w2 = w1 + cols;
+        const int8_t *w3 = w2 + cols;
+        const float s0 = e->sc[r], s1 = e->sc[r+1], s2 = e->sc[r+2], s3 = e->sc[r+3];
+        const int32_t m0 = e->wsum[r], m1 = e->wsum[r+1];
+        const int32_t m2 = e->wsum[r+2], m3 = e->wsum[r+3];
+        for(int t0 = 0; t0 < nb; t0 += 4){
+            int nt = nb - t0; if(nt > 4) nt = 4;
+            __m512i acc[4][4];
+            for(int i = 0; i < 4; i++)
+                for(int t = 0; t < 4; t++) acc[i][t] = _mm512_setzero_si512();
+            for(int c = 0; c < cols; c += 64){
+                __m512i y0 = _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 0) * cols + c));
+                __m512i y1 = nt > 1 ? _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 1) * cols + c)) : y0;
+                __m512i y2 = nt > 2 ? _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 2) * cols + c)) : y0;
+                __m512i y3 = nt > 3 ? _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 3) * cols + c)) : y0;
+                __m512i u0 = _mm512_loadu_si512((const void *)(w0 + c));
+                __m512i u1 = _mm512_loadu_si512((const void *)(w1 + c));
+                __m512i u2 = _mm512_loadu_si512((const void *)(w2 + c));
+                __m512i u3 = _mm512_loadu_si512((const void *)(w3 + c));
+                acc[0][0] = _mm512_dpbusd_epi32(acc[0][0], y0, u0);
+                acc[1][0] = _mm512_dpbusd_epi32(acc[1][0], y0, u1);
+                acc[2][0] = _mm512_dpbusd_epi32(acc[2][0], y0, u2);
+                acc[3][0] = _mm512_dpbusd_epi32(acc[3][0], y0, u3);
+                acc[0][1] = _mm512_dpbusd_epi32(acc[0][1], y1, u0);
+                acc[1][1] = _mm512_dpbusd_epi32(acc[1][1], y1, u1);
+                acc[2][1] = _mm512_dpbusd_epi32(acc[2][1], y1, u2);
+                acc[3][1] = _mm512_dpbusd_epi32(acc[3][1], y1, u3);
+                acc[0][2] = _mm512_dpbusd_epi32(acc[0][2], y2, u0);
+                acc[1][2] = _mm512_dpbusd_epi32(acc[1][2], y2, u1);
+                acc[2][2] = _mm512_dpbusd_epi32(acc[2][2], y2, u2);
+                acc[3][2] = _mm512_dpbusd_epi32(acc[3][2], y2, u3);
+                acc[0][3] = _mm512_dpbusd_epi32(acc[0][3], y3, u0);
+                acc[1][3] = _mm512_dpbusd_epi32(acc[1][3], y3, u1);
+                acc[2][3] = _mm512_dpbusd_epi32(acc[2][3], y3, u2);
+                acc[3][3] = _mm512_dpbusd_epi32(acc[3][3], y3, u3);
+            }
+            for(int t = 0; t < nt; t++){
+                float as = a->sc[t0 + t];
+                int d0 = _mm512_reduce_add_epi32(acc[0][t]) - 128 * m0;
+                int d1 = _mm512_reduce_add_epi32(acc[1][t]) - 128 * m1;
+                int d2 = _mm512_reduce_add_epi32(acc[2][t]) - 128 * m2;
+                int d3 = _mm512_reduce_add_epi32(acc[3][t]) - 128 * m3;
+                float *yp = Y + (size_t)(t0 + t) * rows + r;
+                yp[0] = (float)d0 * s0 * as;
+                yp[1] = (float)d1 * s1 * as;
+                yp[2] = (float)d2 * s2 * as;
+                yp[3] = (float)d3 * s3 * as;
+            }
+        }
+    }
+    for(; r < r1; r++){
+        const int8_t *w = e->w + (size_t)r * cols;
+        const float s = e->sc[r];
+        const int32_t ms = e->wsum[r];
+        for(int t0 = 0; t0 < nb; t0 += 4){
+            int nt = nb - t0; if(nt > 4) nt = 4;
+            __m512i acc[4];
+            for(int t = 0; t < 4; t++) acc[t] = _mm512_setzero_si512();
+            for(int c = 0; c < cols; c += 64){
+                __m512i u = _mm512_loadu_si512((const void *)(w + c));
+                for(int t = 0; t < nt; t++){
+                    __m512i y = _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + t) * cols + c));
+                    acc[t] = _mm512_dpbusd_epi32(acc[t], y, u);
+                }
+            }
+            for(int t = 0; t < nt; t++){
+                int d = _mm512_reduce_add_epi32(acc[t]) - 128 * ms;
+                Y[(size_t)(t0 + t) * rows + r] = (float)d * s * a->sc[t0 + t];
+            }
+        }
+    }
+}
+#else
+static void mt_i8_free_all(void){}
+int mt_ref_i8_warm(const void *W, unsigned type, int rows, int cols){
+    (void)W; (void)type; (void)rows; (void)cols; return 0;
+}
+#endif
+
+static int mt_ref_matmul_i8(const void *W, unsigned type, const float *X, float *Y,
+                            int batch, int rows, int cols);
+
+typedef struct { const void *e; const void *a; float *Y; int rows; } mt_i8job;
+
+#if defined(__x86_64__) || defined(__i386__)
+static void mt_i8_range(void *ctx, int tid, int b0, int b1){
+    (void)tid;
+    mt_i8job *j = (mt_i8job *)ctx;
+    int r0 = b0 * 4, r1 = b1 * 4;
+    if(r1 > j->rows) r1 = j->rows;
+    if(r0 >= r1) return;
+    mt_i8_rows((const mt_i8ent *)j->e, (const mt_i8act *)j->a, j->Y, r0, r1);
+}
+#endif
+
+static int mt_ref_matmul_i8(const void *W, unsigned type, const float *X, float *Y,
+                            int batch, int rows, int cols){
+#if !defined(__x86_64__) && !defined(__i386__)
+    (void)W; (void)type; (void)X; (void)Y; (void)batch; (void)rows; (void)cols;
+    return -1;
+#else
+    if(batch < 4 || (cols & 63) || rows < 4) return -1;
+    mt_i8ent *e = mt_i8_get(W, type, rows, cols);
+    if(!e) return -1;
+    uint8_t *q = (uint8_t *)malloc((size_t)batch * (size_t)cols);
+    float *as = (float *)malloc((size_t)batch * sizeof(float));
+    if(!q || !as){ free(q); free(as); return -1; }
+    for(int b = 0; b < batch; b++)
+        mt_i8_quant_row(X + (size_t)b * cols, q + (size_t)b * cols, &as[b], cols);
+    mt_i8act act = { q, as, batch, cols };
+    mt_pool_init(g_want_threads);
+    int nt = g_want_threads;
+    if(nt < 1) nt = 1;
+    if(nt > g_nworkers + 1) nt = g_nworkers + 1;
+    int nblk = (rows + 3) / 4;
+    if(nt > nblk) nt = nblk;
+    if(nt <= 1){
+        mt_i8_rows(e, &act, Y, 0, rows);
+    } else {
+        mt_i8job job = { e, &act, Y, rows };
+        mt_mv_task tk[MT_MAX_WORKERS];
+        int cnts_[MT_MAX_WORKERS];
+        mt_split_rows(nblk, nt, cnts_);
+        int start = 0;
+        for(int i = 0; i < nt; i++){
+            memset(&tk[i], 0, sizeof(tk[i]));
+            tk[i].gfn = mt_i8_range;
+            tk[i].gctx = &job;
+            tk[i].gbegin = start;
+            tk[i].gend = start + cnts_[i];
+            start += cnts_[i];
+        }
+        mt_pool_run(tk, nt);
+    }
+    free(q);
+    free(as);
+    return 0;
+#endif
+}
+
+typedef struct { const void *e1; const void *e2; const void *a; float *Y1; float *Y2; int rows; } mt_i8pjob;
+
+#if defined(__x86_64__) || defined(__i386__)
+static void mt_i8p_range(void *ctx, int tid, int b0, int b1){
+    (void)tid;
+    mt_i8pjob *j = (mt_i8pjob *)ctx;
+    int r0 = b0 * 4, r1 = b1 * 4;
+    if(r1 > j->rows) r1 = j->rows;
+    if(r0 >= r1) return;
+    mt_i8_rows((const mt_i8ent *)j->e1, (const mt_i8act *)j->a, j->Y1, r0, r1);
+    mt_i8_rows((const mt_i8ent *)j->e2, (const mt_i8act *)j->a, j->Y2, r0, r1);
+}
+#endif
+
+int mt_ref_matmul_i8_pair(const void *W1, const void *W2, unsigned type,
+                          const float *X, float *Y1, float *Y2,
+                          int batch, int rows, int cols){
+#if !defined(__x86_64__) && !defined(__i386__)
+    (void)W1; (void)W2; (void)type; (void)X; (void)Y1; (void)Y2;
+    (void)batch; (void)rows; (void)cols;
+    return -1;
+#else
+    if(batch < 4 || (cols & 63) || rows < 4) return -1;
+    mt_i8ent *e1 = mt_i8_get(W1, type, rows, cols);
+    if(!e1) return -1;
+    mt_i8ent *e2 = mt_i8_get(W2, type, rows, cols);
+    if(!e2) return -1;
+    uint8_t *q = (uint8_t *)malloc((size_t)batch * (size_t)cols);
+    float *as = (float *)malloc((size_t)batch * sizeof(float));
+    if(!q || !as){ free(q); free(as); return -1; }
+    for(int b = 0; b < batch; b++)
+        mt_i8_quant_row(X + (size_t)b * cols, q + (size_t)b * cols, &as[b], cols);
+    mt_i8act act = { q, as, batch, cols };
+    mt_pool_init(g_want_threads);
+    int nt = g_want_threads;
+    if(nt < 1) nt = 1;
+    if(nt > g_nworkers + 1) nt = g_nworkers + 1;
+    int nblk = (rows + 3) / 4;
+    if(nt > nblk) nt = nblk;
+    if(nt <= 1){
+        mt_i8_rows(e1, &act, Y1, 0, rows);
+        mt_i8_rows(e2, &act, Y2, 0, rows);
+    } else {
+        mt_i8pjob job = { e1, e2, &act, Y1, Y2, rows };
+        mt_mv_task tk[MT_MAX_WORKERS];
+        int cnts_[MT_MAX_WORKERS];
+        mt_split_rows(nblk, nt, cnts_);
+        int start = 0;
+        for(int i = 0; i < nt; i++){
+            memset(&tk[i], 0, sizeof(tk[i]));
+            tk[i].gfn = mt_i8p_range;
+            tk[i].gctx = &job;
+            tk[i].gbegin = start;
+            tk[i].gend = start + cnts_[i];
+            start += cnts_[i];
+        }
+        mt_pool_run(tk, nt);
+    }
+    free(q);
+    free(as);
+    return 0;
+#endif
 }
 
 typedef struct {
@@ -2075,6 +2549,7 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
         return 0;
     }
     if(cols % blck != 0) return -1;
+    if(batch >= 4 && mt_ref_matmul_i8(W, type, X, Y, batch, rows, cols) == 0) return 0;
     int nblk = cols / blck;
     if(nblk <= 0) return -1;
 
@@ -2093,11 +2568,11 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
     const int use_deq = (_deq_env && batch >= 4 && blck > 0 && tsz > 0 && cols > 0);
     if(use_deq){
         /* nothing else to prepare */
-    } else if(blck == 256){
+    } else if(blck == 256 || mt_dx_is(type)){
         if((size_t)batch > (size_t)-1 / ((size_t)nblk * sizeof(block_q8_K))) return -1;
         ak = malloc((size_t)batch * nblk * sizeof(block_q8_K));
         if(!ak) return -1;
-        for(int b=0;b<batch;b++) mt_quantize_row_q8_K(X + (size_t)b*cols, ak + (size_t)b*nblk, cols);
+        mt_act_q8k_pad(X, batch, cols, nblk, (block_q8_K*)ak);
     } else if(blck == 32){
         if((size_t)batch > (size_t)-1 / ((size_t)nblk * sizeof(block_q8_0))) return -1;
         a0 = malloc((size_t)batch * nblk * sizeof(block_q8_0));
@@ -2204,6 +2679,13 @@ int mt_ref_matmul_multi(const mt_mm_job *jobs, int nj, const float *X, int batch
         int b = mt_type_blck(jobs[i].type);
         if(b != 32 && b != 256) return -1;
     }
+    if(batch >= 4){
+        int i = 0;
+        for(; i < nj; i++)
+            if(mt_ref_matmul_i8(jobs[i].W, jobs[i].type, X, jobs[i].Y,
+                                batch, jobs[i].rows, cols) != 0) break;
+        if(i == nj) return 0;
+    }
     const block_q8_K *ak[3] = {NULL, NULL, NULL};
     const block_q8_0 *a0[3] = {NULL, NULL, NULL};
     int alias_k = -1, alias_0 = -1;
@@ -2298,10 +2780,10 @@ int mt_ref_matmul_pair(const void *W1, const void *W2, unsigned type,
     int nblk = cols / blck;
     const block_q8_K *ak = NULL;
     const block_q8_0 *a0 = NULL;
-    if(blck == 256){
+    if(blck == 256 || mt_dx_is(type)){
         ak = malloc((size_t)batch * nblk * sizeof(block_q8_K));
         if(!ak) return -1;
-        for(int b=0;b<batch;b++) mt_quantize_row_q8_K(X + (size_t)b*cols, ak + (size_t)b*nblk, cols);
+        mt_act_q8k_pad(X, batch, cols, nblk, (block_q8_K*)ak);
     } else if(blck == 32){
         a0 = malloc((size_t)batch * nblk * sizeof(block_q8_0));
         if(!a0) return -1;

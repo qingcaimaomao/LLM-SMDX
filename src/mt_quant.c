@@ -1,6 +1,7 @@
 /* Quant */
 
 #include "mt_quant.h"
+#include "mt_dx.h"
 #include "mt_iq_tables.h"
 #include "mt_simd.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -313,7 +314,8 @@ int mt_type_has_vec_dot(uint32_t type){
     case MT_GGML_TYPE_Q4_0: case MT_GGML_TYPE_Q5_0: case MT_GGML_TYPE_Q8_0:
     case MT_GGML_TYPE_Q4_0_PACKED:
         return 1;
-    default: return 0;
+    default:
+        return mt_dx_is(type) ? 1 : 0;
     }
 }
 
@@ -573,6 +575,7 @@ void dequantize_row_mxfp4(const block_mxfp4 *x, float *y, int64_t k){
 }
 
 int mt_type_size(uint32_t type){
+    if(mt_dx_is(type)) return mt_dx_size(type);
     switch(type){
     case MT_GGML_TYPE_F32:  return 4;
     case MT_GGML_TYPE_F16:  return 2;
@@ -606,6 +609,7 @@ int mt_type_size(uint32_t type){
     }
 }
 int mt_type_blck(uint32_t type){
+    if(mt_dx_is(type)) return MT_DX_BLK;
     switch(type){
     case MT_GGML_TYPE_F32:
     case MT_GGML_TYPE_F16:
@@ -679,6 +683,7 @@ int mt_dequantize_row(uint32_t type,const void *src,float *dst,int64_t n){
     if(blck<=0||n%blck!=0)return -1;
 
     if(mt_dequant_row_x86_hook && mt_dequant_row_x86_hook(type, src, dst, n)) return 0;
+    if(mt_dx_is(type)){ mt_dx_dequant_row(type, src, dst, n); return 0; }
     switch(type){
     case MT_GGML_TYPE_F32:  memcpy(dst,src,(size_t)n*4); return 0;
     case MT_GGML_TYPE_F16:  {

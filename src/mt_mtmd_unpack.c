@@ -8,6 +8,7 @@
 
 #include "mt_zip.h"
 #include "mt_mtmd.h"
+#include "mt_dx.h"
 
 static uint32_t r32(const uint8_t *p){ return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
 static uint64_t r64(const uint8_t *p){ return (uint64_t)r32(p)|((uint64_t)r32(p+4)<<32); }
@@ -119,6 +120,7 @@ typedef struct {
     char     name[68];
     uint64_t off;       
     uint64_t nbytes;
+    uint32_t type;
 } mtens;
 
 static int parse_mtml_dir(const uint8_t *h, long hlen, mtens **out, int *out_n, uint64_t *data_off){
@@ -139,6 +141,7 @@ static int parse_mtml_dir(const uint8_t *h, long hlen, mtens **out, int *out_n, 
         memcpy(t[i].name, e, nl_len); t[i].name[nl_len] = 0;
         t[i].off    = r64(e+f_off_o);
         t[i].nbytes = r64(e + ent_sz - 8);
+        t[i].type   = r32(e + f_type_o);
     }
     *out = t; *out_n = (int)n;
     return 0;
@@ -215,6 +218,10 @@ int main(int argc, char **argv){
         mtens *m = find_mten(mt, mn, gt[i].name);
         if(!m){
             fprintf(stderr, MT_E "error: " MT_R "tensor %s missing in model.mtml\n", gt[i].name);
+            bad = 1; break;
+        }
+        if(mt_dx_is(m->type)){
+            fprintf(stderr, MT_E "error: " MT_R "tensor %s uses dx quantization; GGUF cannot store dx types, keep the .mtmd or re-quantize from the source GGUF\n", gt[i].name);
             bad = 1; break;
         }
         if(gt[i].g_off > UINT64_MAX - m->nbytes){ bad = 1; break; }

@@ -6,8 +6,16 @@
 #include "mt_zip.h"
 #include "mt_gguf.h"
 #include "mt_quant.h"
+#include "mt_dx.h"
 
 static const char *type_name(uint32_t t){
+    if(mt_dx_is(t)){
+        static char dxn[16];
+        int a = 0, b = 0;
+        mt_dx_bits(t, &a, &b);
+        snprintf(dxn, sizeof(dxn), "dx%d_%d", a, b);
+        return dxn;
+    }
     switch(t){
         case MT_GGML_TYPE_F32:  return "F32";
         case MT_GGML_TYPE_F16:  return "F16";
@@ -43,7 +51,7 @@ static const char *type_name(uint32_t t){
 static void usage(const char *a0){
     printf("\n\033[1;36mllm-smdx-mtmd\033[0m  \033[2m-\033[0m  GGUF <-> .mtmd container\n"
            "\n\033[1;35mUSAGE\033[0m\n"
-           "  \033[32m%s convert <in.gguf> <out.mtmd>\033[0m   pack\n"
+           "  \033[32m%s convert <in.gguf> <out.mtmd> [-dx dx4_2]\033[0m   pack\n"
            "  \033[32m%s info    <file.mtmd>\033[0m        show config\n"
            "  \033[32m%s list    <file.mtmd>\033[0m        list members\n"
            "\n\033[1;35mFORMAT\033[0m\n"
@@ -57,8 +65,17 @@ static void usage(const char *a0){
            "\n", a0, a0, a0);
 }
 
-static int cmd_convert(const char *in, const char *out){
-    return mt_mtmd_pack(in, out, 1) == 0 ? 0 : 1;
+static int parse_dx(const char *s, int *a, int *b){
+    int x = 0, y = 0;
+    if(!s || strncmp(s, "dx", 2) != 0) return -1;
+    if(sscanf(s + 2, "%d_%d", &x, &y) != 2) return -1;
+    if(x < 1 || x > 16 || y < 1 || y > 16) return -1;
+    *a = x; *b = y;
+    return 0;
+}
+
+static int cmd_convert(const char *in, const char *out, int dxa, int dxb){
+    return mt_mtmd_pack(in, out, dxa, dxb, 1) == 0 ? 0 : 1;
 }
 
 static int cmd_info_gguf(const char *path){
@@ -205,8 +222,21 @@ int main(int argc, char **argv){
         usage(argv[0]); return 0;
     }
     if(!strcmp(cmd, "convert") && argc >= 4){
-        printf("\033[1;36m[mtmd]\033[0m packing %s -> %s\n", argv[2], argv[3]);
-        return cmd_convert(argv[2], argv[3]);
+        const char *pos[2] = {NULL, NULL};
+        int np = 0, dxa = 0, dxb = 0;
+        for(int i = 2; i < argc; i++){
+            if(!strcmp(argv[i], "-dx") && i + 1 < argc){
+                if(parse_dx(argv[++i], &dxa, &dxb) != 0){
+                    fprintf(stderr, "bad -dx value, expected dx1_1..dx16_16\n");
+                    return 1;
+                }
+            } else if(np < 2) pos[np++] = argv[i];
+        }
+        if(np < 2 || !pos[0] || !pos[1]){ usage(argv[0]); return 1; }
+        if(dxa) printf("\033[1;36m[mtmd]\033[0m packing %s -> %s  dx%d_%d\n", pos[0], pos[1], dxa, dxb);
+        else    printf("\033[1;36m[mtmd]\033[0m packing %s -> %s\n", pos[0], pos[1]);
+        if(dxa) printf("\033[1;36m[mtmd]\033[0m dx mode: dx%d_%d\n", dxa, dxb);
+        return cmd_convert(pos[0], pos[1], dxa, dxb);
     }
     if(!strcmp(cmd, "info") && argc >= 3) return cmd_info(argv[2]);
     if(!strcmp(cmd, "list") && argc >= 3) return cmd_list(argv[2]);

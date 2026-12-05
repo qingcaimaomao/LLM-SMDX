@@ -51,9 +51,6 @@ LLM-SMDX 是一个偏工程向的本地推理运行时
 包含多模态图片输入路径
 支持 Vulkan 1.1 compute shader 后端
 
-当前版本为技术预览版本
-非生产级推理服务
-
 ## 优点
 
 - 轻量
@@ -143,20 +140,27 @@ HTTP 服务
 
 测试条件
 - 模型 Qwen2.5-0.5B-Instruct Q4_K_M
-- KV cache f32（默认）
+- KV cache f32(默认)
 - 上下文 512
 - 温度 0
-- 同窗口交替跑
 
 手机 ARM64，8 核 A53/A55 同构，P60处理器，无 dotprod 无 i8mm
 - 30.7 tok/s极限，-Rr 4bit -Rrffn 4bit
 - 23.7 tok/s，只开 -Rr 4bit，4bit记录
-- 13.52 tok/s，-Rr 4bit 最好的一次，其他多次落在 12.35 到 13.52
+- 13.52 tok/s，-Rr 4bit 最好的一次，其他多次落在 12.35 到 13.62
 - llama.cpp -t 4，Prompt 23.8 到 26.0 t/s，Gen 12.3 到 12.6 tok/s
 
-- x86_64 云主机 / 121.0 到 125.5 tok/s(AVX512)
-- x86_64 llama.cpp / 183.0 tok/s
+- x86_64 云主机clang SMDX / 64.37 到 70.29 tok/s
+- x86_64 gcc SMDX / 69.95tok/s 到 69.86tok/s
+- x86_64 llama.cpp / 70.40 tok/s
 
+## DX量化数据
+- GGUF Q4_K_M / 内存397.8MB / 70.29tok
+- dx4_2 / 内存290.2MB / 11.88tok
+- dx4_4 / 内存319.1MB / 12.37tok
+<p align="center">
+  <img src="assets/icon-dx.png" width="180" alt="LLM-SMDX dx">
+</p>
 ## 构建选项
 
 ```sh

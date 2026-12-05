@@ -647,7 +647,7 @@ int main(int argc, char **argv){
         printf("  " MT_C "[mtmd]" MT_R " packing into single-file container...\n");
         char tmp[720]; snprintf(tmp, sizeof tmp, "%s.tmp.gguf", out);
         if(rename(out, tmp) != 0){ fprintf(stderr, MT_E "error: " MT_R "rename failed\n"); return 1; }
-        int rc = mt_mtmd_pack(tmp, out, 1);
+        int rc = mt_mtmd_pack(tmp, out, 0, 0, 1);
         unlink(tmp);
         return rc == 0 ? 0 : 1;
     }

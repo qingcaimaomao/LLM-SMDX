@@ -22,7 +22,7 @@ void mt_args_default(mt_cli_args *a){
     a->n_predict    = 256;
     a->repeat_penalty = 1.1f;
     a->repeat_last_n  = 64;
-    a->prefill_batch = 32;
+    a->prefill_batch = 64;
     a->think        = 0;
     a->http         = 0;
     a->rr_bits      = 5;

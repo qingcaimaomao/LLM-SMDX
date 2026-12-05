@@ -397,6 +397,7 @@ int main(int argc, char **argv){
         fprintf(stderr, MTC_ERR "error: " MTC_RST "kv alloc failed (ctx=%d, layers=%d)\n", ctx, n_layers);
         return 1;
     }
+    mt_forward_i8_prebuild(f, cfg.n_layers, cfg.n_embd, cfg.n_ff);
     double t_load1 = now_ms();
 
     mt_print_banner(f, &cfg, c.model, ctx, c.threads,
@@ -462,7 +463,7 @@ int main(int argc, char **argv){
     int pos = 0;
     float *logits = NULL;
     {
-        int pf_batch = 16;
+        int pf_batch = 64;
         if(pf_batch < 1) pf_batch = 1;
         if(pf_batch > 64) pf_batch = 64;
         for(int i = 0; i < n_ids; ){

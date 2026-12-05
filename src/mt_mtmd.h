@@ -29,7 +29,7 @@ long mt_mtml_nbytes(uint32_t type, uint32_t ndim, const uint32_t ne[4]);
 
  
  
-int mt_mtmd_pack(const char *gguf_path, const char *out_path, int verbose);
+int mt_mtmd_pack(const char *gguf_path, const char *out_path, int dxa, int dxb, int verbose);
 
  
  

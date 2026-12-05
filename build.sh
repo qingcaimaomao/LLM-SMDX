@@ -114,8 +114,13 @@ EOF
 
 GPU=0
 GPU_CHOICE=""
+USE_GCC=0
 while [ $# -gt 0 ]; do
     case "$1" in
+        -gcc|--gcc)
+            USE_GCC=1
+            shift
+            ;;
         -gpu|--gpu)
             GPU=1
             shift
@@ -130,9 +135,10 @@ while [ $# -gt 0 ]; do
 
         -h|--help)
             cat <<HELP
-usage: ./build.sh [-gpu [1|2|3|4|5|gl|vulkan|gles|cuda|all]]
+usage: ./build.sh [-gcc] [-gpu [1|2|3|4|5|gl|vulkan|gles|cuda|all]]
 
   no flag : CPU only (stub GPU backend)
+  -gcc    : build with gcc instead of clang/cc
   -gpu    : print <GPU后端选择> and build the selected backend as
             build/lib/libllm-smdx_gpu_*.so; the binaries load it with dlopen
 
@@ -152,11 +158,15 @@ HELP
             ;;
         *)
             echo "error: unknown argument: $1" >&2
-            echo "usage: ./build.sh [-gpu [1|2|3|4|5]]" >&2
+            echo "usage: ./build.sh [-gcc] [-gpu [1|2|3|4|5]]" >&2
             exit 2
             ;;
     esac
 done
+
+if [ "$USE_GCC" = 1 ]; then
+    CC=gcc
+fi
 
 if [ "$GPU" = 0 ]; then
     echo "${A}<${VERSION}>如果需要GPU请加-gpu${N}"
@@ -399,7 +409,7 @@ fi
 COMMON_SRCS="src/mt_gguf.c src/mt_quant.c src/mt_ref.c src/mt_forward.c src/mt_kv.c \
     src/mt_sampler.c src/mt_bpe.c src/mt_neon.c src/mt_family.c src/mt_log.c \
     src/mt_zip.c src/mt_mtmd.c src/mt_json.c src/mt_npu.c src/mt_nnapi.c \
-    src/mt_simd_x86.c $GPU_SRC"
+    src/mt_simd_x86.c src/mt_dx.c $GPU_SRC"
 CLI_SRCS="src/mt_cli_args.c src/mt_cli_shell.c src/mt_llm_cli.c src/mt_cli_http.c"
 EXTRA_SRCS="src/mt_http.c src/mt_completion.c src/mt_mtmd_tool.c \
     src/mt_mtmd_unpack.c src/mt_weight.c src/mt_quantize.c \
@@ -503,15 +513,15 @@ $CC $COMMON_OBJS $(obj_of src/mt_http.c) -o build/llm-smdx-http \
 $CC $COMMON_OBJS $(obj_of src/mt_completion.c) -o build/llm-smdx-completion \
     -lm -pthread -ldl $GPU_LIBS $RPA $EXPORT $LDFLAGS || die "failed to build llm-smdx-completion"
 
-MTMD_OBJS="$(obj_of src/mt_mtmd_tool.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_zip.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_log.c)"
+MTMD_OBJS="$(obj_of src/mt_mtmd_tool.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_zip.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
 $CC $MTMD_OBJS -o build/llm-smdx-mtmd -lm $LDFLAGS >/dev/null 2>&1 \
     || die "failed to build llm-smdx-mtmd"
 
-UNPACK_OBJS="$(obj_of src/mt_mtmd_unpack.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_zip.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_log.c)"
+UNPACK_OBJS="$(obj_of src/mt_mtmd_unpack.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_zip.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
 $CC $UNPACK_OBJS -o build/llm-smdx-gguf-mtmd -lm $LDFLAGS >/dev/null 2>&1 \
     || die "failed to build llm-smdx-gguf-mtmd"
 
-WEIGHT_OBJS="$(obj_of src/mt_weight.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_zip.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c)"
+WEIGHT_OBJS="$(obj_of src/mt_weight.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_zip.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
 $CC $WEIGHT_OBJS -o build/llm-smdx-weight -lm $LDFLAGS \
     >/dev/null 2>&1 || die "failed to build llm-smdx-weight"
 

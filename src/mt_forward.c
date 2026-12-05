@@ -1183,6 +1183,32 @@ void mt_forward_k16_prebuild(mt_gguf_file *f, int n_layer, int n_embd, int n_ff)
     }
 }
 
+void mt_forward_i8_prebuild(mt_gguf_file *f, int n_layer, int n_embd, int n_ff){
+    const char *en = getenv("MT_I8_PREBUILD");
+    if(en && atoi(en) == 0) return;
+    for(int l = 0; l < n_layer; l++){
+        char nm[64];
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", l);
+        mt_gguf_tensor_info *ti = mt_gguf_find_tensor(f, nm);
+        if(ti && tensor_shape2(f, ti, n_ff, n_embd) == 0){
+            const uint8_t *W = mt_gguf_tensor_data(f, ti);
+            if(W) mt_ref_i8_warm(W, ti->type, n_ff, n_embd);
+        }
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", l);
+        ti = mt_gguf_find_tensor(f, nm);
+        if(ti && tensor_shape2(f, ti, n_ff, n_embd) == 0){
+            const uint8_t *W = mt_gguf_tensor_data(f, ti);
+            if(W) mt_ref_i8_warm(W, ti->type, n_ff, n_embd);
+        }
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", l);
+        ti = mt_gguf_find_tensor(f, nm);
+        if(ti && tensor_shape2(f, ti, n_embd, n_ff) == 0){
+            const uint8_t *W = mt_gguf_tensor_data(f, ti);
+            if(W) mt_ref_i8_warm(W, ti->type, n_embd, n_ff);
+        }
+    }
+}
+
 static int mt_matvec_tensor(mt_gguf_file *f, const char *name,
                             const float *x, float *y, int rows, int cols){
     mt_gguf_tensor_info *ti = mt_gguf_find_tensor(f, name);
@@ -2214,6 +2240,8 @@ static int mt_bmm_pair(mt_gguf_file *f, mt_gguf_tensor_info *t1, mt_gguf_tensor_
     if(t1->n_dims != 2 || t2->n_dims != 2) return -1;
     if(t1->dims[0] != (uint64_t)cols || t1->dims[1] != (uint64_t)rows) return -1;
     if(t2->dims[0] != (uint64_t)cols || t2->dims[1] != (uint64_t)rows) return -1;
+    if(mt_ref_matmul_i8_pair(mt_gguf_tensor_data(f,t1), mt_gguf_tensor_data(f,t2),
+                             ty, X, Y1, Y2, batch, rows, cols) == 0) return 0;
     return mt_ref_matmul_pair(mt_gguf_tensor_data(f,t1), mt_gguf_tensor_data(f,t2),
                               ty, X, Y1, Y2, batch, rows, cols);
 }

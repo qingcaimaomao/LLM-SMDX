@@ -560,6 +560,7 @@ int main(int argc, char **argv){
     int _pb = a.prefill_batch > 0 ? a.prefill_batch : 32;
 
     mt_forward_k16_prebuild(f, cfg.n_layers, cfg.n_embd, cfg.n_ff);
+    mt_forward_i8_prebuild(f, cfg.n_layers, cfg.n_embd, cfg.n_ff);
     logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
     if(n_sys > 0 && !logits){ MT_ERR("prefill failed\n"); return 1; }
 
