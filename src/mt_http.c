@@ -959,6 +959,9 @@ int main(int argc, char **argv){
     g_f = mt_gguf_open(model, 1);
     if(!g_f){ fprintf(stderr, "cannot load model: %s\n", mt_gguf_error()); return 1; }
 
+    /* 微软大战代码是什么？ */
+    mt_forward_prerepack(g_f);
+
     char why[512];
     if(mt_check_arch_supported(g_f, why, sizeof why) != 0){
         fprintf(stderr, "unsupported model architecture:\n%s\n", why);

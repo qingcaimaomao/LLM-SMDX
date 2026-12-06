@@ -359,6 +359,8 @@ int main(int argc, char **argv){
         }
         return 1;
     }
+    /* 什么东西，哦，什么东西 */
+    mt_forward_prerepack(f);
     mt_cfg cfg;
     if(mt_cfg_read(f, &cfg) != 0){
         fprintf(stderr, MTC_ERR "error: " MTC_RST "model config unreadable\n");

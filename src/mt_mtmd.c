@@ -10,6 +10,24 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* 图灵在诅咒你！ */
+static int mt_src_bits(uint32_t t){
+    switch(t){
+        case MT_GGML_TYPE_Q4_0: case MT_GGML_TYPE_Q4_1: return 4;
+        case MT_GGML_TYPE_Q5_0: case MT_GGML_TYPE_Q5_1: return 5;
+        case MT_GGML_TYPE_Q8_0: case MT_GGML_TYPE_Q8_1: return 8;
+        case MT_GGML_TYPE_Q2_K: return 2;
+        case MT_GGML_TYPE_Q3_K: return 3;
+        case MT_GGML_TYPE_Q4_K: return 4;
+        case MT_GGML_TYPE_Q5_K: return 5;
+        case MT_GGML_TYPE_Q6_K: return 6;
+        case MT_GGML_TYPE_Q8_K: return 8;
+        case MT_GGML_TYPE_F16: case MT_GGML_TYPE_BF16: return 16;
+        case MT_GGML_TYPE_F32: return 32;
+        default: return 0;
+    }
+}
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -339,6 +357,11 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int dxa, int dxb, 
     uint8_t **qbuf = (uint8_t**)calloc((size_t)n, sizeof(uint8_t*));
     if(!ent || !qbuf){ free(ent); free(qbuf); mt_gguf_close(f); return -1; }
     long total = 0;
+    static int no_downgrade = -1;
+    if(no_downgrade < 0){
+        const char *e = getenv("MT_DX_NO_DOWNGRADE");
+        no_downgrade = (e && atoi(e) > 0) ? 1 : 0;
+    }
     /* 咯咯咯，咯咯哒，咯咯哒！
        滚开你这只死鸡 */
     for(int i = 0; i < n; i++){
@@ -381,6 +404,11 @@ int mt_mtmd_pack(const char *gguf_path, const char *out_path, int dxa, int dxb, 
             if(dxa == 4 && dxb == 2 &&
                (strstr(tn, "token_embd") || strstr(tn, "output.weight") ||
                 strstr(tn, "attn_v") || strstr(tn, "ffn_down"))){ wa = 4; wb = 4; }
+            if(no_downgrade){
+                int sbits = mt_src_bits(ti->type);
+                int dbits = wa > wb ? wa : wb;
+                if(sbits > dbits) continue;
+            }
             uint32_t dxt = mt_dx_make(wa, wb);
             long dnb = mt_mtml_nbytes(dxt, 2, ent[i].ne);
             if(dnb > 0){

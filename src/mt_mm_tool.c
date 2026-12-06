@@ -53,6 +53,7 @@ int main(int argc, char **argv){
     mt_forward_deq_cache_clear();
     mt_gguf_file *f = mt_gguf_open(mp, 0);
     if(!f){ fprintf(stderr, "open: unable to load %s\n", mp); return 1; }
+    mt_forward_prerepack(f);
     if(!mt_vision_available(f)){
         fprintf(stderr, "error: no mmproj.* tensors in this model\n");
         return 1;
