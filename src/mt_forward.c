@@ -6,6 +6,7 @@ static double _now_ms(void){
 #include "mt_forward.h"
 #include "mt_log.h"
 #include "mt_quant.h"
+#include "mt_dx.h"
 #include <limits.h>
 #include "mt_ref.h"
 #include "mt_neon.h"

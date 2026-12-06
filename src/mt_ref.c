@@ -2513,6 +2513,7 @@ int mt_ref_matmul_blk(const void *W, unsigned type, const float *X, float *Y,
     return 0;
 }
 
+#if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
 typedef struct {
     const uint8_t    *blob; size_t group;
     const block_q8_0 *a; const float *ad; int astride;
@@ -2545,6 +2546,7 @@ static void mt_i4mm_range(void *ctx, int tid, int g0, int g1){
         }
     }
 }
+#endif /* !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR) -- int4 path is ARM NEON only */
 
 int mt_ref_matmul_int4(const void *blob, size_t group_bytes, const float *X, float *Y,
                        int batch, int rows, int cols){

@@ -235,10 +235,6 @@ float mt_dot_q5r_q8_0(const int8_t *w, const uint16_t *dw,
 void  mt_repack_q5_0_4rows(const void *s0, const void *s1, const void *s2, const void *s3,
                            uint8_t *dst, int nblk);
 #define MT_Q4R4_BLK (64 + 8)
-void  mt_repack_f32_4rows_4bit(const float *w0, const float *w1, const float *w2, const float *w3,
-                               uint8_t *dst, int cols, double *err2, double *sig2);
-void  mt_repack_q5_0_4rows_4bit(const void *s0, const void *s1, const void *s2, const void *s3,
-                                uint8_t *dst, int nblk);
 void  mt_dequant_q4r4_row(const uint8_t *group, size_t group_bytes, int row,
                           float *out, int cols);
 void  mt_dot_q4r4_q8_0(const uint8_t *w4, const block_q8_0 *a, const float *ad,
@@ -248,6 +244,13 @@ void  mt_dot_q4r4_q8_0_b4(const uint8_t *w4, const block_q8_0 *a, const float *a
 void  mt_dot_q5r4_q8_0(const uint8_t *w4, const block_q8_0 *a, const float *ad,
                        int nb, float *out4);
 #endif
+/* 4-row repack kernels: implementations in mt_quant.c are built on all
+   platforms; declarations must stay outside the ARM-only block above so
+   x86 builds can see them (fixes clang implicit-declaration errors). */
+void  mt_repack_f32_4rows_4bit(const float *w0, const float *w1, const float *w2, const float *w3,
+                               uint8_t *dst, int cols, double *err2, double *sig2);
+void  mt_repack_q5_0_4rows_4bit(const void *s0, const void *s1, const void *s2, const void *s3,
+                                uint8_t *dst, int nblk);
 float mt_vec_dot_q8_0_q8_0(const block_q8_0 *w, const block_q8_0 *a, int nb);
 
 /* x86-64 AVX2 kernels (mt_simd_x86.c). Selected at runtime when the CPU has
