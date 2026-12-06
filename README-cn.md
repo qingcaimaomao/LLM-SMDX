@@ -43,13 +43,13 @@ LLM-SMDX 是一个偏工程向的本地推理运行时
 不依赖 Python
 不依赖 PyTorch
 编译后为若干命令行工具
-支持 GGUF 与 .mtmd 容器
+支持 GGUF 与 .mtmd 
 包含 BPE tokenizer
 包含 KV cache
 包含量化权重
 包含 OpenAI 兼容 HTTP 接口
 包含多模态图片输入路径
-支持 Vulkan 1.1 compute shader 后端
+支持 Vulkan 1.1 后端
 
 ## 优点
 
@@ -68,61 +68,46 @@ cd LLM-SMDX
 ```
 
 ## 编译
-
-需要 C 编译器与 sh
 支持 GCC 与 Clang
-构建脚本不会自动安装依赖
-
 ```sh
 ./build.sh
 ```
-
-默认并行编译
 内存受限环境可设置 `JOBS=2`
 多核环境可设置 `JOBS=8`
 启用 GPU 后端
-
 ```sh
 ./build.sh -gpu
 ```
-
-GPU 后端菜单包含
+GPU 后端支持
 OpenGL
 Vulkan 1.1
 OpenGL ES
 CUDA
-全部后端
-
-Vulkan 后端使用 Vulkan 1.1 compute shader
+Vulkan 后端使用 Vulkan 1.1
 
 ## 运行
 
 交互式 CLI
-
 ```sh
 ./build/llm-smdx-cli -m model.gguf -ctx 2048            # KV 默认 f32，-kv f16 可省一半内存
 ```
 
 单次续写
-
 ```sh
 ./build/llm-smdx-completion -m model.gguf -p "你好" -n 64
 ```
 
 HTTP 服务
-
 ```sh
 ./build/llm-smdx-http -m model.gguf -port 10250 -ctx 2048 -kv f32   # 服务端 KV 默认 f16，内存紧张时可保持默认
 ```
 
 多模态输入
-
 ```sh
 ./build/llm-smdx-mm model.gguf image.png
 ```
 
 ## 构建产物
-
 - `build/llm-smdx-cli`
 - `build/llm-smdx-http`
 - `build/llm-smdx-completion`
@@ -133,8 +118,6 @@ HTTP 服务
 - `build/llm-smdx-npu`
 - `build/llm-smdx-mm`
 - `build/lib/libllm-smdx_gpu_*.so`
-
-所有构建产物使用小写名称
 
 ## 实测成绩
 
@@ -150,17 +133,31 @@ HTTP 服务
 - 13.52 tok/s，-Rr 4bit 最好的一次，其他多次落在 12.35 到 13.62
 - llama.cpp -t 4，Prompt 23.8 到 26.0 t/s，Gen 12.3 到 12.6 tok/s
 
-- x86_64 云主机clang SMDX / 64.37 到 70.29 tok/s
-- x86_64 gcc SMDX / 69.95tok/s 到 69.86tok/s
+- x86_64 云主机clang SMDX / 70.29 tok/s
 - x86_64 llama.cpp / 70.40 tok/s
 
 ## DX量化数据
-- GGUF Q4_K_M / 内存397.8MB / 70.29tok
-- dx4_2 / 内存290.2MB / 11.88tok
-- dx4_4 / 内存319.1MB / 12.37tok
+## 一号机
+- 服务器:X86 / Xeon Platinum 8582C / 2vCPU / 4G内存
+- Q4KM:45.0 tok/s
+- dx4_2:63.3 tok/s
+- 输出:正常，dx4_2和正常Q4KM无太大区别
+- 模型:qwen-q4km
+## 二号机
+- 服务器:X86 / Xeon Platinum 8457C / 2vCPU / 4G内存
+- dx4_2磁盘文件大小:276.8 MB
+- Q4KM磁盘文件大小:379.4 MB
+- dx4_2数据27.96 tok/s
+- Q4KM数据:24.89 tok/s
+- 输出:正常，dx4_2和正常Q4KM无太大区别
+- 模型:qwen-q4km
+- 注意:dx在越大的服务器上就越强，在小机器上反而比较弱但还是可以超过Q4
+- dx4_2是一种混合格式，4bit+2bit，但是输出影响无太大区别，可以达到更快的速度
+
 <p align="center">
   <img src="assets/icon-dx.png" width="180" alt="LLM-SMDX dx">
 </p>
+
 ## 构建选项
 
 ```sh

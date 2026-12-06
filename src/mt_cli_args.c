@@ -27,6 +27,9 @@ void mt_args_default(mt_cli_args *a){
     a->http         = 0;
     a->rr_bits      = 5;
     a->rr_ffn       = 5;
+    a->q4l          = -1;
+    a->cand         = 0;
+    a->cand_refresh = 16;
     a->no_error     = 0;
     a->http_port    = 13005;
     a->http_key     = NULL;
@@ -83,6 +86,10 @@ void mt_args_help(void){
         "               " MT_D "4bit 少读约 1/4 字节，但会改变数值（重新量化）" MT_R "\n"
         "  " MT_O "-Rrffn" MT_R " <4bit|5bit>  ffn_down(Q6_K) 是否也压 int4            " MT_D "[default 5bit]" MT_R "\n"
         "  " MT_O "-Rq" MT_R " <8bit|off>  Q4_K/Q6_K 展宽为 1 字节/值走 VNNI          " MT_D "[default off]" MT_R "\n"
+        "  " MT_O "-Rk" MT_R " <off|all|ffn> Q4_K-lite 缓存(3.97bit/值)              " MT_D "[default off]" MT_R "\n"
+        "               " MT_D "ffn 只压 FFN gate/up，质量风险最小；all 含输出层" MT_R "\n"
+        "  " MT_O "-Rc" MT_R " <N>          输出层只算 top-N 候选 token 行           " MT_D "[default off]" MT_R "\n"
+        "  " MT_O "-Rcr" MT_R " <N>         候选集每 N 步全量刷新一次               " MT_D "[default 16]" MT_R "\n"
         "               " MT_D "4bit 让 prefill 的 down 段用 4 token x 4 行内核；会改数值" MT_R "\n"
         "  " MT_O "-dev" MT_R "           print kv_check / prefill / profile timings\n"
         "  " MT_O "-v" MT_R "             verbose output\n"
@@ -129,6 +136,26 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         if(!strcmp(k,"-no-loop")||!strcmp(k,"--no-loop")){ a->no_loop=1; continue; }
         if(!strcmp(k,"-mmap")){ a->no_mmap=0; continue; }
         if(!strcmp(k,"-dev")||!strcmp(k,"-debug")){ a->dev=1; continue; }
+        if(!strcmp(k,"-Rk") && i+1<argc){
+            const char *v = argv[++i];
+            if(!strcmp(v,"off")||!strcmp(v,"0")) a->q4l = 0;
+            else if(!strcmp(v,"all")||!strcmp(v,"1")) a->q4l = 1;
+            else if(!strcmp(v,"ffn")) a->q4l = 2;
+            else { fprintf(stderr,"-Rk must be off, all or ffn, got: %s\n", v); return -1; }
+            continue;
+        }
+        if(!strcmp(k,"-Rc") && i+1<argc){
+            long x = 0;
+            if(parse_long_opt(argv[++i], 1, 1000000, &x)){ fprintf(stderr,"bad value for -Rc: %s\n", argv[i]); return -1; }
+            a->cand = (int)x;
+            continue;
+        }
+        if(!strcmp(k,"-Rcr") && i+1<argc){
+            long x = 0;
+            if(parse_long_opt(argv[++i], 1, 100000, &x)){ fprintf(stderr,"bad value for -Rcr: %s\n", argv[i]); return -1; }
+            a->cand_refresh = (int)x;
+            continue;
+        }
         if(!strcmp(k,"-Rrffn") && i+1<argc){
             const char *v = argv[++i];
             if(!strcmp(v,"4bit")||!strcmp(v,"4")) a->rr_ffn = 4;

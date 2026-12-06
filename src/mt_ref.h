@@ -53,4 +53,8 @@ int  mt_ref_matmul(const void *W, unsigned type,
                    const float *X, float *Y,
                    int batch, int rows, int cols);
 void mt_ref_set_log_cb(void (*cb)(const char *));
+void mt_ref_cand_set(const int *idx, int n);
+void mt_ref_cand_clear(void);
+int  mt_ref_cand_count(void);
+void mt_ref_cand_active(int on);
 #endif

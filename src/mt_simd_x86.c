@@ -145,6 +145,51 @@ MT_AVX2 float mt_vec_dot_q4_K_q8_K_avx2(const block_q4_K *w, const block_q8_K *a
     return mt_q4k_dot_one(w, a, nb, _mm256_set1_epi8(0x0F));
 }
 
+MT_AVX2 static inline __m256i mt_q4kl_group(const uint8_t *qs, const int8_t *y, int g,
+                                            __m256i nib, __m256i c8, __m256i ones){
+    __m256i v = _mm256_loadu_si256((const __m256i *)qs);
+    if(g == 3) v = _mm256_blend_epi32(v, _mm256_set1_epi32((int)0x88888888u), 0xC0);
+    __m256i lo = _mm256_sub_epi8(_mm256_and_si256(v, nib), c8);
+    __m256i hi = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(v, 4), nib), c8);
+    __m256i y0 = _mm256_loadu_si256((const __m256i *)y);
+    __m256i y1 = _mm256_loadu_si256((const __m256i *)(y + 32));
+    __m256i p0 = _mm256_maddubs_epi16(_mm256_abs_epi8(lo), _mm256_sign_epi8(y0, lo));
+    __m256i p1 = _mm256_maddubs_epi16(_mm256_abs_epi8(hi), _mm256_sign_epi8(y1, hi));
+    return _mm256_add_epi32(_mm256_madd_epi16(p0, ones), _mm256_madd_epi16(p1, ones));
+}
+
+MT_AVX2 float mt_vec_dot_q4kl_q8_K(const block_q4kl *w, const block_q8_K *a, int nb){
+    const __m256i nib = _mm256_set1_epi8(0x0F);
+    const __m256i c8  = _mm256_set1_epi8(8);
+    const __m256i ones= _mm256_set1_epi16(1);
+    __m256 acc = _mm256_setzero_ps();
+    for(int i = 0; i < nb; i++){
+        uint32_t sl; memcpy(&sl, w[i].sc, 4);
+        uint32_t sh = w[i].sc[4];
+        int sv[8];
+        for(int j = 0; j < 6; j++) sv[j] = (int)((sl >> (5*j)) & 31u);
+        sv[6] = (int)(((sl >> 30) | (sh << 2)) & 31u);
+        sv[7] = (int)((sh >> 3) & 31u);
+        __m256i sumi = _mm256_setzero_si256();
+        for(int g = 0; g < 4; g++){
+            const uint8_t *qs = w[i].qs + g * 32;
+            const int8_t *y = a[i].qs + g * 64;
+            __m256i v = _mm256_loadu_si256((const __m256i *)qs);
+            if(g == 3) v = _mm256_blend_epi32(v, _mm256_set1_epi32((int)0x88888888u), 0xC0);
+            __m256i lo = _mm256_sub_epi8(_mm256_and_si256(v, nib), c8);
+            __m256i hi = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(v, 4), nib), c8);
+            __m256i y0 = _mm256_loadu_si256((const __m256i *)y);
+            __m256i y1 = _mm256_loadu_si256((const __m256i *)(y + 32));
+            __m256i p0 = _mm256_maddubs_epi16(_mm256_abs_epi8(lo), _mm256_sign_epi8(y0, lo));
+            __m256i p1 = _mm256_maddubs_epi16(_mm256_abs_epi8(hi), _mm256_sign_epi8(y1, hi));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p0, _mm256_set1_epi16((short)sv[2*g])));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p1, _mm256_set1_epi16((short)sv[2*g+1])));
+        }
+        float d = MT_H2F(&w[i].d) * a[i].d / 31.0f;
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi), _mm256_set1_ps(d), acc);
+    }
+    return mt_hsum256_ps(acc);
+}
 /* ---- Q6_K: 2 halves x 128 values, one int8 scale per 16 values --------- */
 
 /* For group g of a 32-value vector the 16 scale lanes hold scale 2g for the

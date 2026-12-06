@@ -9,13 +9,13 @@
 </p>
 
 <p align="center">
-  <i>This chicken tried to run the chicken-401B model inside its own brain and got cooked 🍗</i><br>
+  <i>This chicken tried to run a chicken-401B model inside its own brain, and ended up roasted 🍗</i><br>
   <b>Compute specs:</b><br>
   Brain processor: chicken-KFC10<br>
-  Brain clock: 5.0GHz rice-eating frequency<br>
+  Brain clock: rice-eating frequency 5.0GHz<br>
   Memory: 200g chicken brain capacity<br>
-  Cooling: natural air cooling<br>
-  <b>Failure reason:</b> the 401B model was too large, the brain overloaded, thermal runaway followed, and it ended up as a delicious KFC Original Recipe chicken.
+  Cooling: passive air cooling<br>
+  <b>Failure reason:</b> the 401B model was too large, the brain overloaded, thermal runaway followed, and it finally became a delicious KFC Original Recipe chicken.
 </p>
 
 [![sh](https://img.shields.io/badge/sh-4EAA25?style=flat-square&logo=gnubash&logoColor=white)](https://www.gnu.org/software/bash/)
@@ -26,37 +26,37 @@
 [![GCC](https://img.shields.io/badge/GCC-388D3F?style=for-the-badge&logo=gnu&logoColor=white)](https://gcc.gnu.org/)
 [![Clang](https://img.shields.io/badge/Clang-262D3A?style=for-the-badge&logo=llvm&logoColor=white)](https://clang.llvm.org/)
 [![Android](https://img.shields.io/badge/Android-34A853?style=for-the-badge&logo=android&logoColor=white)](https://www.android.com/)
-[![Termux](https://img.shields.io/badge/Termux-000000?style=for-the-badge&logo=terminal&logoColor=white)](https://termux.com/)
+[![Termux](https://img.shields.io/badge/Termux-000000?style=for-the-badge&logo=termux&logoColor=white)](https://termux.com/)
 [![GGUF](https://img.shields.io/badge/GGUF-gray?style=for-the-badge)](https://github.com/ggerganov/ggml)
 
 <p align="center">
   A GGUF / .mtmd inference runtime written in C<br>
-  CPU by default<br>
-  OpenGL, Vulkan 1.1, OpenGL ES and CUDA as optional backends
+  CPU is the default backend<br>
+  OpenGL, Vulkan 1.1, OpenGL ES, and CUDA are optional backends
 </p>
 
-English documentation is this file / Chinese [README.md](README.md)
+Chinese documentation: [README.md](README.md) / English documentation: this file
 
 ## Overview
 
-LLM-SMDX is an engineering-oriented local inference runtime
-No Python
-No PyTorch
-Builds into several command-line tools
-Supports GGUF and .mtmd containers
-Includes a BPE tokenizer
-Includes KV cache
-Includes quantized weights
-Includes an OpenAI-compatible HTTP interface
-Includes a multimodal image input path
-Supports a Vulkan 1.1 compute shader backend
+LLM-SMDX is an engineering-oriented local inference runtime.
+No Python.
+No PyTorch.
+It compiles into a set of command-line tools.
+Supports GGUF and .mtmd.
+Includes a BPE tokenizer.
+Includes a KV cache.
+Includes quantized weights.
+Includes an OpenAI-compatible HTTP API.
+Includes a multimodal image input path.
+Supports a Vulkan 1.1 backend.
 
-## Highlights
+## Advantages
 
 - Lightweight
 - Low disk usage
-- The nine CPU binaries take only about 2.6MB, excluding model files
-- No Python or PyTorch runtime dependencies
+- The nine CPU executables take only about 2.6MB, excluding model files
+- No Python or PyTorch runtime dependency
 - CPU backend by default
 - Optional Vulkan 1.1 compute shader backend
 
@@ -68,61 +68,46 @@ cd LLM-SMDX
 ```
 
 ## Build
-
-Requires a C compiler and sh
-Supports GCC and Clang
-The build script does not install dependencies automatically
-
+GCC and Clang are supported.
 ```sh
 ./build.sh
 ```
-
-Parallel compilation is enabled by default
-Set `JOBS=2` in memory-constrained environments
-Set `JOBS=8` on multi-core machines
-Enable the GPU backend
-
+For memory-constrained environments, set `JOBS=2`.
+For multi-core environments, set `JOBS=8`.
+Enable the GPU backend:
 ```sh
 ./build.sh -gpu
 ```
-
-The GPU backend menu includes
+GPU backends:
 OpenGL
 Vulkan 1.1
 OpenGL ES
 CUDA
-All backends
-
-The Vulkan backend uses Vulkan 1.1 compute shaders
+The Vulkan backend uses Vulkan 1.1.
 
 ## Run
 
-Interactive CLI
-
+Interactive CLI:
 ```sh
 ./build/llm-smdx-cli -m model.gguf -ctx 2048            # KV defaults to f32; -kv f16 halves memory
 ```
 
-Single completion
-
+Single continuation:
 ```sh
 ./build/llm-smdx-completion -m model.gguf -p "Hello" -n 64
 ```
 
-HTTP service
-
+HTTP server:
 ```sh
-./build/llm-smdx-http -m model.gguf -port 10250 -ctx 2048 -kv f32   # server KV defaults to f16; keep the default if memory is tight
+./build/llm-smdx-http -m model.gguf -port 10250 -ctx 2048 -kv f32   # Server KV defaults to f16; keep the default if memory is tight
 ```
 
-Multimodal input
-
+Multimodal input:
 ```sh
 ./build/llm-smdx-mm model.gguf image.png
 ```
 
-## Build artifacts
-
+## Build outputs
 - `build/llm-smdx-cli`
 - `build/llm-smdx-http`
 - `build/llm-smdx-completion`
@@ -134,66 +119,76 @@ Multimodal input
 - `build/llm-smdx-mm`
 - `build/lib/libllm-smdx_gpu_*.so`
 
-All build artifacts use lowercase names
+## Measured results
 
-## Benchmarks
-
-Test conditions
+Test conditions:
 - Model: Qwen2.5-0.5B-Instruct Q4_K_M
 - KV cache: f32 (default)
 - Context: 512
 - Temperature: 0
 
-Phone, ARM64, 8-core homogeneous A53/A55, P60 processor, no dotprod, no i8mm
+Mobile ARM64, 8-core homogeneous A53/A55, P60 processor, no dotprod, no i8mm:
 - 30.7 tok/s peak, -Rr 4bit -Rrffn 4bit
 - 23.7 tok/s with only -Rr 4bit, 4bit record
-- 13.52 tok/s best run with -Rr 4bit; other runs ranged from 12.35 to 13.62
-- llama.cpp -t 4, Prompt 23.8 to 26.0 t/s, Gen 12.3 to 12.6 tok/s
+- 13.52 tok/s, best run with -Rr 4bit; other runs ranged from 12.35 to 13.62
+- llama.cpp -t 4: Prompt 23.8 to 26.0 t/s, Gen 12.3 to 12.6 tok/s
 
-- x86_64 cloud host, clang SMDX / 64.37 to 70.29 tok/s
-- x86_64 gcc SMDX / 69.95 to 69.86 tok/s
+- x86_64 cloud host, clang, SMDX / 70.29 tok/s
 - x86_64 llama.cpp / 70.40 tok/s
 
 ## DX quantization data
-- GGUF Q4_K_M / size 397.8MB / 70.29 tok
-- dx4_2 / size 290.2MB / 11.88 tok
-- dx4_4 / size 319.1MB / 12.37 tok
+## Machine 1
+- Server: X86 / Xeon Platinum 8582C / 2vCPU / 4G RAM
+- Q4KM: 45.0 tok/s
+- dx4_2: 63.3 tok/s
+- Output: normal; no major difference between dx4_2 and regular Q4KM
+- Model: qwen-q4km
+## Machine 2
+- Server: X86 / Xeon Platinum 8457C / 2vCPU / 4G RAM
+- dx4_2 disk file size: 276.8 MB
+- Q4KM disk file size: 379.4 MB
+- dx4_2 result: 27.96 tok/s
+- Q4KM result: 24.89 tok/s
+- Output: normal; no major difference between dx4_2 and regular Q4KM
+- Model: qwen-q4km
+- Note: dx gets stronger on larger servers; it is relatively weaker on small machines but can still beat Q4
+- dx4_2 is a mixed format, 4bit + 2bit, but the output impact is minimal and it achieves higher speed
+
 <p align="center">
   <img src="assets/icon-dx.png" width="180" alt="LLM-SMDX dx">
 </p>
+
 ## Build options
 
 ```sh
-JOBS=4 ./build.sh            # default portable build: -O3 -mtune=native, runtime AVX2 dispatch on x86
-MT_NATIVE=1 ./build.sh       # adds -march=native, runs only on this machine
-MT_WARN=1 ./build.sh         # print full compiler warnings (only a count by default)
-MT_BIND=1 ./build.sh         # pin threads across cores by core index at runtime
+JOBS=4 ./build.sh            # Default portable build: -O3 -mtune=native, runtime AVX2 dispatch on x86
+MT_NATIVE=1 ./build.sh       # Add -march=native; runs only on this machine
+MT_WARN=1 ./build.sh         # Print full compiler warnings (only a count is shown by default)
+MT_BIND=1 ./build.sh         # Pin threads across cores by core index at runtime
 ```
 
-## Directory layout
+## Directory structure
 
-- `src` C source
+- `src` C source code
 - `shaders` Vulkan compute shaders
-- `prebuilt` precompiled GPU libraries
+- `prebuilt` prebuilt GPU libraries
 - `build.sh` build script
 
 ## Security
 
-`llm-smdx-http` listens on `127.0.0.1` by default
-Use `-host <addr>` to change the bind address
-Optional built-in Bearer authentication: `-key <token>` or the `MT_HTTP_KEY` environment variable
-It refuses to start when bound to a non-loopback address without a key
-For public deployments, still put it behind a reverse proxy and TLS
+`llm-smdx-http` listens on `127.0.0.1` by default.
+Use `-host <addr>` to change the bind address.
+Built-in optional Bearer authentication: `-key <token>` or the `MT_HTTP_KEY` environment variable.
+Startup is refused when binding to a non-loopback address without a key.
+For public deployments, placing it behind a reverse proxy and TLS is still recommended.
 
 ## Contact
 
-- Email 3946205863@qq.com
-- QQ 3946205863
+- Email: 3946205863@qq.com
+- QQ: 3946205863
 
 ## License
 
-See `LICENSE` for the project license
-See `NOTICE.txt` for third-party notices
-IQ quantization references retain the relevant llama.cpp notices
-
-> （注：部分内容由豆包 AI 生成）
+See `LICENSE` for the project license.
+See `NOTICE.txt` for third-party notices.
+IQ quantization references retain the relevant llama.cpp notices.

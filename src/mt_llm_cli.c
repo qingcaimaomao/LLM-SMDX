@@ -330,10 +330,37 @@ static void mt_crash_dbg_install(void){
     signal(SIGABRT, mt_crash_dbg);
 }
 
+typedef struct { float s; int id; } mt_cand_node;
+static void mt_cand_down(mt_cand_node *h, int n, int i){
+    for(;;){
+        int l = i*2+1, r = l+1, m = i;
+        if(l < n && h[l].s < h[m].s) m = l;
+        if(r < n && h[r].s < h[m].s) m = r;
+        if(m == i) break;
+        mt_cand_node t = h[i]; h[i] = h[m]; h[m] = t; i = m;
+    }
+}
+static void mt_cand_update(const float *lg, int vocab, int C){
+    if(!lg || vocab <= 0 || C <= 0 || C >= vocab){ mt_ref_cand_clear(); return; }
+    mt_cand_node *h = (mt_cand_node *)malloc((size_t)C * sizeof(mt_cand_node));
+    int *idx = (int *)malloc((size_t)C * sizeof(int));
+    if(!h || !idx){ free(h); free(idx); mt_ref_cand_clear(); return; }
+    for(int i = 0; i < C; i++){ h[i].s = lg[i]; h[i].id = i; }
+    for(int i = C/2-1; i >= 0; i--) mt_cand_down(h, C, i);
+    for(int i = C; i < vocab; i++){
+        if(lg[i] > h[0].s){ h[0].s = lg[i]; h[0].id = i; mt_cand_down(h, C, 0); }
+    }
+    for(int i = 0; i < C; i++) idx[i] = h[i].id;
+    mt_ref_cand_set(idx, C);
+    free(h); free(idx);
+}
 int main(int argc, char **argv){
     mt_crash_dbg_install();
     mt_cli_args a;
     if(mt_args_parse(argc, argv, &a)!=0){ mt_args_help(); return 1; }
+    if(a.q4l == 0) setenv("MT_DX_Q4L", "0", 1);
+    else if(a.q4l == 1) setenv("MT_DX_Q4L", "1", 1);
+    else if(a.q4l == 2) setenv("MT_DX_Q4L", "ffn", 1);
     if(a.help){ mt_args_help(); return 0; }
     if(a.version){ printf("LLM-SMDX %s\n", MT_VERSION); return 0; }
     extern int g_mt_verbose;
@@ -788,6 +815,7 @@ int main(int argc, char **argv){
             }
             if(!logits){ gen_ok=0; }
         }
+        if(a.cand > 0 && logits) mt_cand_update(logits, cfg.vocab_size, a.cand);
         free(u_ids); u_ids = NULL;
 
         int n_out = 0;
@@ -851,17 +879,23 @@ int main(int argc, char **argv){
                 }
                 if(stop_tok || special_tok){
 
-                    { double _tf1 = _cli_now_ms();
+                    { int _rf = (a.cand > 0 && a.cand_refresh > 0 && ((step + 1) % a.cand_refresh) == 0);
+                      if(_rf) mt_ref_cand_clear();
+                      double _tf1 = _cli_now_ms();
                       logits = mt_forward_step_into(f, &cfg, kv, next, pos, logits);
-                      g_t_step += _cli_now_ms() - _tf1; }
+                      g_t_step += _cli_now_ms() - _tf1;
+                      if(_rf && logits) mt_cand_update(logits, cfg.vocab_size, a.cand); }
                     if(logits) pos++;
                     else gen_ok = 0;
                     break;
                 }
                 if(pos >= a.ctx-1) break;
-                { double _tf0 = _cli_now_ms();
+                { int _rf = (a.cand > 0 && a.cand_refresh > 0 && ((step + 1) % a.cand_refresh) == 0);
+                  if(_rf) mt_ref_cand_clear();
+                  double _tf0 = _cli_now_ms();
                   logits = mt_forward_step_into(f, &cfg, kv, next, pos, logits);
-                  g_t_step += _cli_now_ms() - _tf0; }
+                  g_t_step += _cli_now_ms() - _tf0;
+                  if(_rf && logits) mt_cand_update(logits, cfg.vocab_size, a.cand); }
                 if(!logits){ gen_ok=0; break; }
                 pos++;
             }

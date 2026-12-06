@@ -13,8 +13,23 @@
 #include "mt_nnapi.h"
 
 #include <time.h>
+#include <string.h>
 
 double g_t_mv = 0.0, g_t_at = 0.0;
+static int *g_cand_idx = NULL;
+static int  g_cand_n = 0;
+static int  g_cand_active = 0;
+void mt_ref_cand_set(const int *idx, int n){
+    free(g_cand_idx); g_cand_idx = NULL; g_cand_n = 0;
+    if(!idx || n <= 0) return;
+    g_cand_idx = (int *)malloc((size_t)n * sizeof(int));
+    if(!g_cand_idx) return;
+    memcpy(g_cand_idx, idx, (size_t)n * sizeof(int));
+    g_cand_n = n;
+}
+void mt_ref_cand_clear(void){ free(g_cand_idx); g_cand_idx = NULL; g_cand_n = 0; g_cand_active = 0; }
+int  mt_ref_cand_count(void){ return g_cand_n; }
+void mt_ref_cand_active(int on){ g_cand_active = on && g_cand_n > 0; }
 static double _ms_now(void){
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec*1e3 + (double)t.tv_nsec/1e6;
@@ -24,6 +39,7 @@ static double _ms_now(void){
 #include "mt_dx.h"
 #include "mt_neon.h"
 #include <time.h>
+#include <string.h>
 static struct { double ms[64]; long n[64]; } g_prof;
 void mt_prof_dump(void){
     const char *nm[]={"F32","F16","Q4_0","Q4_1","?","?","Q5_0","Q5_1","Q8_0","Q8_1",
@@ -346,6 +362,40 @@ static void *mt_mv_worker(void *p){
         int st = t->row_step > 0 ? t->row_step : 1;
         int rstride = t->row_stride > 0 ? t->row_stride : nblk * t->tsz;
         const uint8_t *Wb = t->W;
+#if defined(__x86_64__) || defined(__i386__)
+        if(st == 1 && t->a_k && t->type == MT_DX4K_TYPE){
+            for(int r = t->row_start; r < t->row_end; r++){
+                const uint8_t *row = Wb + (size_t)r * rstride;
+                t->y[r] = mt_vec_dot_q4_K_q8_K_avx2((const block_q4_K *)row, t->a_k, nblk);
+            }
+            return NULL;
+        }
+        if(st == 1 && t->a_k && t->type == MT_DX4L_TYPE){
+            for(int r = t->row_start; r < t->row_end; r++){
+                const uint8_t *row = Wb + (size_t)r * rstride;
+                t->y[r] = mt_vec_dot_q4kl_q8_K((const block_q4kl *)row, t->a_k, nblk);
+            }
+            return NULL;
+        }
+#endif
+        if(st == 1 && t->a_k && mt_dx_is(t->type)){
+            int r = t->row_start;
+            for(; r + 1 < t->row_end; r += 2){
+                const uint8_t *row0 = Wb + (size_t)r * rstride;
+                const uint8_t *row1 = row0 + rstride;
+                float o0, o1;
+                if(mt_dx_dot2(t->type, row0, row1, t->a_k, nblk, &o0, &o1) == 0){
+                    t->y[r] = o0; t->y[r+1] = o1;
+                } else {
+                    t->y[r] = vec_dot_dispatch(row0, t->type, t->a_k, t->a_0, nblk);
+                    t->y[r+1] = vec_dot_dispatch(row1, t->type, t->a_k, t->a_0, nblk);
+                }
+            }
+            for(; r < t->row_end; r++)
+                t->y[r] = vec_dot_dispatch(Wb + (size_t)r * rstride,
+                                           t->type, t->a_k, t->a_0, nblk);
+            return NULL;
+        }
 #if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
 
         static int row_mode = -1;
@@ -1351,10 +1401,21 @@ static int mt_matvec_quant_q8(const void *W, unsigned type,
 
     if(!mt_type_has_vec_dot(type)) return mt_matvec_iq_fallback(W, type, x, y, rows, cols);
 
+    int cols_act = cols;
     int blck = mt_type_blck(type);
     int tsz  = mt_type_size(type);
     if(blck<=0 || tsz<=0 || cols%blck!=0) return -1;
     int row_stride = 0;
+#if defined(__x86_64__) || defined(__i386__)
+    if(mt_dx_is(type)){
+        int cp = cols;
+        const void *q4 = mt_dx_q4k_cache(W, type, rows, cols, &cp);
+        if(q4){
+            if(mt_dx_q4k_lite(W)){ W = q4; type = MT_DX4L_TYPE; blck = QK_K; tsz = (int)sizeof(block_q4kl); cols = cp; }
+            else { W = q4; type = MT_DX4K_TYPE; blck = QK_K; tsz = (int)sizeof(block_q4_K); cols = cp; }
+        }
+    }
+#endif
     if(type == MT_GGML_TYPE_Q4_0_PACKED){
         int nblk = cols / 32;
         row_stride = (nblk * 16 + nblk * 2 + 15) & ~15;
@@ -1382,7 +1443,7 @@ static int mt_matvec_quant_q8(const void *W, unsigned type,
             d_k = p2; d_k_n = need;
         }
         a_k = d_k;
-        mt_act_q8k_pad(x, 1, cols, need, a_k);
+        mt_act_q8k_pad(x, 1, cols_act, need, a_k);
     } else if(blck == 32){
         static __thread block_q8_0 *c_0 = NULL; static __thread int c_0_n = 0;
         int need = cols / 32;
@@ -1395,6 +1456,27 @@ static int mt_matvec_quant_q8(const void *W, unsigned type,
         mt_quantize_row_q8_0(x, a_0, cols);
     } else return -1;
 
+    if(g_cand_active && g_cand_idx && g_cand_n > 0){
+        int nblk = cols / blck;
+        int rs = row_stride > 0 ? row_stride : nblk * tsz;
+        for(int k = 0; k < g_cand_n; k++){
+            int id = g_cand_idx[k];
+            if(id < 0 || id >= rows) continue;
+            const uint8_t *row = (const uint8_t *)W + (size_t)id * rs;
+#if defined(__x86_64__) || defined(__i386__)
+            if(type == MT_DX4L_TYPE){
+                y[id] = mt_vec_dot_q4kl_q8_K((const block_q4kl *)row, a_k, nblk);
+                continue;
+            }
+            if(type == MT_DX4K_TYPE){
+                y[id] = mt_vec_dot_q4_K_q8_K_avx2((const block_q4_K *)row, a_k, nblk);
+                continue;
+            }
+#endif
+            y[id] = vec_dot_dispatch(row, type, a_k, a_0, nblk);
+        }
+        return 0;
+    }
     if(type == MT_GGML_TYPE_Q8_0 && blck == 32){
         int nblk8 = cols / 32;
         if(mt_q8_mv_k16(W, a_0, y, rows, nblk8, tsz) == 0) return 0;
@@ -1993,6 +2075,7 @@ typedef struct {
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <string.h>
 static double g_mmp[3];
 static int g_mmp_on = -1;
 static double mt_now(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1e3+ts.tv_nsec/1e6; }

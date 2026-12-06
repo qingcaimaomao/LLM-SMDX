@@ -653,6 +653,7 @@ static int mt_ffn4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
                        const uint8_t **out_blob, size_t *out_group);
 static int mt_rr_ffn_on(void);
 static double g_ffn4_rms = 0.0;
+static pthread_mutex_t g_ffn4_acc_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static mt_gguf_file *g_rr_file = NULL;
 
@@ -662,6 +663,17 @@ static int    g_rr_n = 0;
 void mt_forward_prerepack(mt_gguf_file *f){
     if(!f) return;
     g_rr_file = f;
+#if defined(__x86_64__) || defined(__i386__)
+    for(uint64_t i = 0; i < f->tensor_count; i++){
+        mt_gguf_tensor_info *ti = &f->tensors[i];
+        if(!ti->name || ti->n_dims != 2 || !mt_dx_is(ti->type)) continue;
+        int cols = (int)ti->dims[0], rows = (int)ti->dims[1];
+        if(cols <= 0 || rows <= 0) continue;
+        const void *W = mt_gguf_tensor_data(f, ti);
+        int cp = 0;
+        mt_dx_q4k_cache(W, ti->type, rows, cols, &cp);
+    }
+#endif
 #if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
     return;
 #else
@@ -958,31 +970,31 @@ static int mt_rr_ffn_on(void){
 
 typedef struct { mt_gguf_file *f; mt_gguf_tensor_info *ti;
                  int cols; size_t group; uint8_t *dst;
-                 double acc[32];    } mt_ffn4_job;
+                 double acc[32]; int fail;    } mt_ffn4_job;
 
 static void mt_ffn4_rows(void *ctx, int tid, int g0, int g1){
     (void)tid;
     mt_ffn4_job *j = (mt_ffn4_job*)ctx;
-    static __thread float *tb = NULL; static __thread size_t tb_n = 0;
-    size_t need = (size_t)4 * (size_t)j->cols;
-    if(tb_n < need){
-        float *p = (float*)realloc(tb, need * sizeof(float));
-        if(!p) return;
-        tb = p; tb_n = need;
-    }
     const uint8_t *base = mt_gguf_tensor_data(j->f, j->ti);
     int blck = mt_type_blck(j->ti->type), tsz = mt_type_size(j->ti->type);
-    if(blck <= 0 || tsz <= 0) return;
+    if(!base || blck <= 0 || tsz <= 0){ j->fail = 1; return; }
+    size_t need = (size_t)4 * (size_t)j->cols;
+    float *tb = (float*)malloc(need * sizeof(float));
+    if(!tb){ j->fail = 1; return; }
     size_t rstride = (size_t)(j->cols / blck) * (size_t)tsz;
     for(int g = g0; g < g1; g++){
         for(int r = 0; r < 4; r++)
             mt_dequantize_row_neon(j->ti->type, base + (size_t)(g * 4 + r) * rstride,
                                    tb + (size_t)r * j->cols, j->cols);
-        double *ac = j->acc + (size_t)(tid & 15) * 2;
+        double e2 = 0.0, s2 = 0.0;
         mt_repack_f32_4rows_4bit(tb, tb + j->cols, tb + 2 * (size_t)j->cols,
                                  tb + 3 * (size_t)j->cols,
-                                 j->dst + (size_t)g * j->group, j->cols, ac, ac + 1);
+                                 j->dst + (size_t)g * j->group, j->cols, &e2, &s2);
+        pthread_mutex_lock(&g_ffn4_acc_mu);
+        j->acc[0] += e2; j->acc[1] += s2;
+        pthread_mutex_unlock(&g_ffn4_acc_mu);
     }
+    free(tb);
 }
 
 static int mt_ffn4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int cols,
@@ -1007,6 +1019,7 @@ static int mt_ffn4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
     memset(&jb, 0, sizeof(jb));
     jb.f = f; jb.ti = ti; jb.cols = cols; jb.group = group; jb.dst = dst;
     mt_ref_parallel(mt_ffn4_rows, &jb, rows / 4);
+    if(jb.fail){ free(dst); return -1; }
     double e2 = 0.0, s2 = 0.0;
     for(int i = 0; i < 32; i++){ e2 += jb.acc[i * 2]; s2 += jb.acc[i * 2 + 1]; }
     if(s2 > 0.0) g_ffn4_rms = sqrt(e2 / s2) * 100.0;
@@ -1801,12 +1814,22 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
         const uint8_t *te_mm = mt_gguf_tensor_data(f,te_lm);
         const void *out_w = te_mm;
         unsigned out_type = te_lm->type;
+        int _cand = mt_ref_cand_count() > 0;
         int _q4 = 0;
-        if(!g_force_f32 && te_mm){
+        if(_cand){
+            out_w = te_mm;
+            out_type = te_lm->type;
+        } else if(!g_force_f32 && te_mm){
             _q4 = mt_fast_output_q4(f, te_lm, vocab, n_embd, &out_w, &out_type);
             if(!_q4){ out_w = te_mm; out_type = te_lm->type; }
         }
         int _ok = 0;
+        if(_cand){
+            for(int i = 0; i < vocab; i++) logits[i] = -1e30f;
+            mt_ref_cand_active(1);
+            _ok = (mt_ref_matvec_quant(out_w, out_type, h, logits, vocab, n_embd) == 0);
+            mt_ref_cand_active(0);
+        } else {
         if(!g_force_f32){
             const uint8_t *b4; size_t g4;
             if(mt_q4r4_get(f, te_lm, vocab, n_embd, &b4, &g4) == 0)
@@ -1822,6 +1845,7 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
         if(!_ok && !g_force_f32 && out_w && (!_q4 || out_type == MT_GGML_TYPE_Q4_0 || out_type == MT_GGML_TYPE_Q4_0_PACKED))
             _ok = (mt_ref_matvec_quant(out_w, out_type, h, logits, vocab, n_embd) == 0);
         if(_q4 && _ok) mt_out_q4_exact_top(f, te_lm, h, logits, vocab, n_embd);
+        }
         if(!_ok){
             int blck_ = mt_type_blck(te_lm->type), tsz_ = mt_type_size(te_lm->type);
             /* 行字节数必须是整块：n_embd 不能整除 blck 时行会错位，宁可失败也不静默算错 */

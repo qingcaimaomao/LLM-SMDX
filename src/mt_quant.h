@@ -113,6 +113,7 @@ typedef struct { uint16_t d; uint16_t s; int8_t qs[32]; } block_q8_1;
 typedef struct { uint8_t scales[16]; uint8_t qs[64]; uint16_t d; uint16_t dmin; } block_q2_K;
 typedef struct { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; uint16_t d; } block_q3_K;
 typedef struct { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qs[128]; } block_q4_K;
+typedef struct __attribute__((packed)) { uint16_t d; uint8_t sc[5]; uint8_t qs[120]; } block_q4kl;
 typedef struct { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; } block_q5_K;
 typedef struct { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; uint16_t d; } block_q6_K;
 typedef struct { float d; int8_t qs[256]; int16_t bsums[16]; } block_q8_K;
@@ -215,6 +216,7 @@ void  mt_vec_dot_q3_K_q8_K_4row_neon(const block_q3_K *w0, const block_q3_K *w1,
                                     float *o0, float *o1, float *o2, float *o3);
 #endif
 float mt_vec_dot_q4_K_q8_K(const block_q4_K *w, const block_q8_K *a, int nb);
+float mt_vec_dot_q4kl_q8_K(const block_q4kl *w, const block_q8_K *a, int nb);
 float mt_vec_dot_q5_K_q8_K(const block_q5_K *w, const block_q8_K *a, int nb);
 float mt_vec_dot_q6_K_q8_K(const block_q6_K *w, const block_q8_K *a, int nb);
 float mt_vec_dot_q8_K_q8_K(const block_q8_K *w, const block_q8_K *a, int nb);
