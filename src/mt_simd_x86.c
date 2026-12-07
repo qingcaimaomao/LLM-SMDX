@@ -693,6 +693,107 @@ int mt_silu_x86(float *x, int n){
     return 0;
 }
 
+MT_AVX2 static void mt_silu_mul_body(float *a, const float *b, int n){
+    int i = 0;
+    for(; i + 7 < n; i += 8){
+        __m256 v = _mm256_loadu_ps(a + i);
+        __m256 nv = _mm256_sub_ps(_mm256_setzero_ps(), v);
+        nv = _mm256_max_ps(nv, _mm256_set1_ps(-80.f));
+        nv = _mm256_min_ps(nv, _mm256_set1_ps(80.f));
+        __m256 e = mt_exp256(nv);
+        __m256 s = _mm256_div_ps(v, _mm256_add_ps(_mm256_set1_ps(1.f), e));
+        _mm256_storeu_ps(a + i, _mm256_mul_ps(s, _mm256_loadu_ps(b + i)));
+    }
+    for(; i < n; i++) a[i] = a[i] / (1.0f + expf(-a[i])) * b[i];
+}
+
+int mt_silu_mul_x86(float *a, const float *b, int n){
+    if(!mt_x86_avx2() || !a || !b || n <= 0) return -1;
+    mt_silu_mul_body(a, b, n);
+    return 0;
+}
+
+MT_AVX2 static void mt_rms_norm_body(float *out, const float *x, const float *w, int n, float eps){
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    int i = 0;
+    for(; i + 15 < n; i += 16){
+        __m256 a = _mm256_loadu_ps(x + i);
+        __m256 b = _mm256_loadu_ps(x + i + 8);
+        acc0 = _mm256_fmadd_ps(a, a, acc0);
+        acc1 = _mm256_fmadd_ps(b, b, acc1);
+    }
+    for(; i + 7 < n; i += 8){
+        __m256 a = _mm256_loadu_ps(x + i);
+        acc0 = _mm256_fmadd_ps(a, a, acc0);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
+    float ss = _mm_cvtss_f32(s);
+    for(; i < n; i++) ss += x[i] * x[i];
+    float rms = sqrtf(ss / (float)n + eps);
+    float inv = 1.0f / rms;
+    __m256 vi = _mm256_set1_ps(inv);
+    i = 0;
+    for(; i + 7 < n; i += 8){
+        __m256 xv = _mm256_mul_ps(_mm256_loadu_ps(x + i), vi);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(xv, _mm256_loadu_ps(w + i)));
+    }
+    for(; i < n; i++) out[i] = x[i] * inv * w[i];
+}
+
+int mt_rms_norm_x86(float *out, const float *x, const float *w, int n, float eps){
+    if(!mt_x86_avx2() || !out || !x || !w || n <= 0) return -1;
+    mt_rms_norm_body(out, x, w, n, eps);
+    return 0;
+}
+
+MT_AVX2 static void mt_softmax_body(float *x, int n){
+    int i = 0;
+    __m256 vmax = _mm256_set1_ps(-3.0e38f);
+    for(; i + 7 < n; i += 8) vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(x + i));
+    __m128 lo = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    lo = _mm_max_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_max_ss(lo, _mm_shuffle_ps(lo, lo, 0x55));
+    float mx = _mm_cvtss_f32(lo);
+    for(; i < n; i++) if(x[i] > mx) mx = x[i];
+
+    __m256 vm = _mm256_set1_ps(mx);
+    __m256 vs = _mm256_setzero_ps();
+    i = 0;
+    for(; i + 7 < n; i += 8){
+        __m256 d = _mm256_sub_ps(_mm256_loadu_ps(x + i), vm);
+        d = _mm256_max_ps(d, _mm256_set1_ps(-80.f));
+        __m256 e = mt_exp256(d);
+        _mm256_storeu_ps(x + i, e);
+        vs = _mm256_add_ps(vs, e);
+    }
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(vs), _mm256_extractf128_ps(vs, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
+    float sum = _mm_cvtss_f32(s);
+    for(; i < n; i++){
+        float d = x[i] - mx;
+        if(d < -80.f) d = -80.f;
+        x[i] = expf(d);
+        sum += x[i];
+    }
+    if(sum <= 0.0f) return;
+    __m256 vi = _mm256_set1_ps(1.0f / sum);
+    i = 0;
+    for(; i + 7 < n; i += 8)
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vi));
+    float inv = 1.0f / sum;
+    for(; i < n; i++) x[i] *= inv;
+}
+
+int mt_softmax_x86(float *x, int n){
+    if(!mt_x86_avx2() || n <= 0) return -1;
+    mt_softmax_body(x, n);
+    return 0;
+}
+
 MT_AVX2 static void mt_mul_body(float *a, const float *b, int n){
     int i = 0;
     for(; i + 7 < n; i += 8)
@@ -1598,7 +1699,10 @@ int mt_mm_multi_row_k(unsigned type, const void *wrow,
     (void)type; (void)wrow; (void)av; (void)nq; (void)nblk; (void)out; return 0;
 }
 int mt_silu_x86(float *x, int n){ (void)x; (void)n; return -1; }
+int mt_softmax_x86(float *x, int n){ (void)x; (void)n; return -1; }
 int mt_mul_x86(float *a, const float *b, int n){ (void)a; (void)b; (void)n; return -1; }
+int mt_silu_mul_x86(float *a, const float *b, int n){ (void)a; (void)b; (void)n; return -1; }
+int mt_rms_norm_x86(float *out, const float *x, const float *w, int n, float eps){ (void)out; (void)x; (void)w; (void)n; (void)eps; return -1; }
 float mt_vec_dot_q8_0_q8_0_avx2(const block_q8_0 *w, const block_q8_0 *a, int nb){
     (void)w; (void)a; (void)nb; return 0.f;
 }

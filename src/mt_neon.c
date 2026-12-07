@@ -193,7 +193,112 @@ static __attribute__((unused)) float dot_q3_K_neon(const uint8_t *row, const flo
     return vaddvq_f32(vacc);
 }
 
+static inline float32x4_t mt_neon_exp(float32x4_t x){
+    float32x4_t z = vmulq_n_f32(x, 1.44269504088896341f);
+    float32x4_t k = vrndnq_f32(z);
+    float32x4_t r = vfmaq_n_f32(x, vnegq_f32(k), 0.6931471805599453f);
+    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+    p = vfmaq_n_f32(p, r, 1.3981999507e-3f);
+    p = vfmaq_n_f32(p, r, 8.3334519073e-3f);
+    p = vfmaq_n_f32(p, r, 4.1665795894e-2f);
+    p = vfmaq_n_f32(p, r, 1.6666665459e-1f);
+    p = vfmaq_n_f32(p, r, 5.0000001201e-1f);
+    p = vfmaq_f32(vaddq_f32(r, vdupq_n_f32(1.0f)), vmulq_f32(r, r), p);
+    int32x4_t ki = vcvtq_s32_f32(k);
+    int32x4_t ex = vshlq_n_s32(vaddq_s32(ki, vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(ex));
+}
+
+static inline float32x4_t mt_neon_silu_v(float32x4_t v){
+    float32x4_t nv = vmaxq_f32(vnegq_f32(v), vdupq_n_f32(-80.f));
+    nv = vminq_f32(nv, vdupq_n_f32(80.f));
+    return vdivq_f32(v, vaddq_f32(vdupq_n_f32(1.f), mt_neon_exp(nv)));
+}
+
+int mt_neon_silu(float *x, int n){
+    int i = 0;
+    for(; i + 3 < n; i += 4) vst1q_f32(x + i, mt_neon_silu_v(vld1q_f32(x + i)));
+    for(; i < n; i++) x[i] = x[i] / (1.0f + expf(-x[i]));
+    return 0;
+}
+
+int mt_neon_silu_mul(float *a, const float *b, int n){
+    int i = 0;
+    for(; i + 3 < n; i += 4)
+        vst1q_f32(a + i, vmulq_f32(mt_neon_silu_v(vld1q_f32(a + i)), vld1q_f32(b + i)));
+    for(; i < n; i++) a[i] = a[i] / (1.0f + expf(-a[i])) * b[i];
+    return 0;
+}
+
+int mt_neon_softmax(float *x, int n){
+    if(n <= 0) return -1;
+    int i = 0;
+    float32x4_t vmax = vdupq_n_f32(-3.0e38f);
+    for(; i + 3 < n; i += 4) vmax = vmaxq_f32(vmax, vld1q_f32(x + i));
+    float mx = vmaxvq_f32(vmax);
+    for(; i < n; i++) if(x[i] > mx) mx = x[i];
+
+    float32x4_t vm = vdupq_n_f32(mx);
+    float32x4_t vs = vdupq_n_f32(0.f);
+    i = 0;
+    for(; i + 3 < n; i += 4){
+        float32x4_t d = vmaxq_f32(vsubq_f32(vld1q_f32(x + i), vm), vdupq_n_f32(-80.f));
+        float32x4_t e = mt_neon_exp(d);
+        vst1q_f32(x + i, e);
+        vs = vaddq_f32(vs, e);
+    }
+    float sum = vaddvq_f32(vs);
+    for(; i < n; i++){
+        float d = x[i] - mx;
+        if(d < -80.f) d = -80.f;
+        x[i] = expf(d);
+        sum += x[i];
+    }
+    if(sum <= 0.0f) return 0;
+    float inv = 1.0f / sum;
+    float32x4_t vi = vdupq_n_f32(inv);
+    i = 0;
+    for(; i + 3 < n; i += 4) vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vi));
+    for(; i < n; i++) x[i] *= inv;
+    return 0;
+}
+
+int mt_neon_rms_norm(float *out, const float *x, const float *w, int n, float eps){
+    if(!out || !x || !w || n <= 0) return -1;
+    float32x4_t a0 = vdupq_n_f32(0.f), a1 = vdupq_n_f32(0.f);
+    int i = 0;
+    for(; i + 7 < n; i += 8){
+        float32x4_t u = vld1q_f32(x + i);
+        float32x4_t v = vld1q_f32(x + i + 4);
+        a0 = vfmaq_f32(a0, u, u);
+        a1 = vfmaq_f32(a1, v, v);
+    }
+    for(; i + 3 < n; i += 4){
+        float32x4_t u = vld1q_f32(x + i);
+        a0 = vfmaq_f32(a0, u, u);
+    }
+    float ss = vaddvq_f32(vaddq_f32(a0, a1));
+    for(; i < n; i++) ss += x[i] * x[i];
+    float rms = sqrtf(ss / (float)n + eps);
+    float inv = 1.0f / rms;
+    float32x4_t vi = vdupq_n_f32(inv);
+    i = 0;
+    for(; i + 3 < n; i += 4)
+        vst1q_f32(out + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vi), vld1q_f32(w + i)));
+    for(; i < n; i++) out[i] = x[i] * inv * w[i];
+    return 0;
+}
+
 #endif  
+
+#if !HAVE_NEON
+int mt_neon_silu(float *x, int n){ (void)x; (void)n; return -1; }
+int mt_neon_silu_mul(float *a, const float *b, int n){ (void)a; (void)b; (void)n; return -1; }
+int mt_neon_softmax(float *x, int n){ (void)x; (void)n; return -1; }
+int mt_neon_rms_norm(float *out, const float *x, const float *w, int n, float eps){
+    (void)out; (void)x; (void)w; (void)n; (void)eps; return -1;
+}
+#endif
 
 int mt_matvec_quant_neon(const void *W, unsigned type,
                          const float *x, float *y, int rows, int cols){

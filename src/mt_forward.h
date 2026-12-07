@@ -35,6 +35,8 @@ float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
 
 float *mt_forward_step_emb(mt_gguf_file *f, const mt_cfg *cfg,
                            struct mt_kv_cache *kvc, const float *emb, int pos);
+float *mt_forward_step_embed(mt_gguf_file *f, const mt_cfg *cfg,
+                             struct mt_kv_cache *kvc, const float *emb, int pos);
 float *mt_forward_step(mt_gguf_file *f, const mt_cfg *cfg,
                        struct mt_kv_cache *kvc, int token_id, int pos);
 float *mt_forward_step_into(mt_gguf_file *f, const mt_cfg *cfg,

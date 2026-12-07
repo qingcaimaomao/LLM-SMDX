@@ -107,6 +107,13 @@ HTTP 服务
 ./build/llm-smdx-mm model.gguf image.png
 ```
 
+交互式 CLI 直接写图片标记，可带问题，也可只发图片（默认问"描述这张图片。"）：
+```sh
+>>> [picture:/path/to.jpg] 这是什么
+>>> [picture:/path/to.jpg]
+```
+模型不含视觉塔（mmproj）时输出 `<不支持图片输入>`。
+
 ## 构建产物
 - `build/llm-smdx-cli`
 - `build/llm-smdx-http`
@@ -130,7 +137,7 @@ HTTP 服务
 手机 ARM64，8 核 A53/A55 同构，P60处理器，无 dotprod 无 i8mm
 - 30.7 tok/s极限，-Rr 4bit -Rrffn 4bit
 - 23.7 tok/s，只开 -Rr 4bit，4bit记录
-- 13.52 tok/s，-Rr 4bit 最好的一次，其他多次落在 12.35 到 13.62
+- 14.52 tok/s，其他多次落在 13 到 14
 - llama.cpp -t 4，Prompt 23.8 到 26.0 t/s，Gen 12.3 到 12.6 tok/s
 
 - x86_64 云主机clang SMDX / 70.29 tok/s

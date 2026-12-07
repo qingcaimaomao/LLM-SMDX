@@ -56,6 +56,8 @@ AI纷扰乱心弦，执相求道隔万渊。
 #include "mt_family.h"
 #include "mt_log.h"
 #include "mt_ref.h"
+#include "mt_vision.h"
+#include "mt_image.h"
 #ifdef MT_PF_PROF
 extern double g_mm_ms;
 extern int    g_mm_prof;
@@ -88,6 +90,23 @@ static long mem_avail_kb(void){
     }
     fclose(fp);
     return kb;
+}
+
+static int auto_prefill_batch(const mt_cfg *c){
+    long per_tok = 4L * ((3L * c->n_embd) + (2L * c->n_heads * c->head_dim)
+                         + (2L * c->n_kv_heads * c->head_dim) + (3L * c->n_ff));
+    if(per_tok <= 0) return 128;
+    long avail = mem_avail_kb();
+    long budget = avail > 0 ? (avail * 1024L) / 12 : (48L << 20);
+    if(budget > (256L << 20)) budget = 256L << 20;
+    if(budget < (16L << 20)) budget = 16L << 20;
+    long pb = budget / per_tok;
+    if(pb < 32) pb = 32;
+    if(pb > 256) pb = 256;
+#if defined(__aarch64__) || defined(__arm__)
+    if(pb > 64) pb = 64;
+#endif
+    return (int)pb;
 }
 
 static volatile int g_spin_paused = 0;
@@ -354,6 +373,68 @@ static void mt_cand_update(const float *lg, int vocab, int C){
     mt_ref_cand_set(idx, C);
     free(h); free(idx);
 }
+
+#define MT_PIC_MAX 8
+
+static int mt_pic_parse(const char *line, char **out, int max, char **clean){
+    if(!line || !out || !clean) return -1;
+    size_t L = strlen(line);
+    char *buf = (char*)malloc(L + 1);
+    if(!buf) return -1;
+    size_t o = 0;
+    int n = 0;
+    const char *p = line;
+    while(*p){
+        if(!strncmp(p, "[picture:", 9)){
+            const char *e = strchr(p + 9, ']');
+            if(e){
+                if(n < max){
+                    size_t pl = (size_t)(e - (p + 9));
+                    char *path = (char*)malloc(pl + 1);
+                    if(path){ memcpy(path, p + 9, pl); path[pl] = 0; out[n++] = path; }
+                }
+                p = e + 1;
+                continue;
+            }
+        }
+        buf[o++] = *p++;
+    }
+    size_t a = 0, b = o;
+    while(a < b && (buf[a] == ' ' || buf[a] == '\t')) a++;
+    while(b > a && (buf[b-1] == ' ' || buf[b-1] == '\t')) b--;
+    if(a > 0 && b > a) memmove(buf, buf + a, b - a);
+    if(b > a) b -= a; else b = 0;
+    buf[b] = 0;
+    *clean = buf;
+    return n;
+}
+
+static float *mt_pic_fit(const float *pix, int W, int H, int p, int *ow, int *oh){
+    if(!pix || W <= 0 || H <= 0 || p <= 0) return NULL;
+    int w = W / p * p, h = H / p * p;
+    if(w <= 0 || h <= 0) return NULL;
+    if(ow) *ow = w;
+    if(oh) *oh = h;
+    if(w == W && h == H) return (float*)pix;
+    int ox = (W - w) / 2, oy = (H - h) / 2;
+    float *out = (float*)malloc(sizeof(float) * 3 * (size_t)w * (size_t)h);
+    if(!out) return NULL;
+    size_t wh = (size_t)w * (size_t)h;
+    for(int c = 0; c < 3; c++)
+        for(int y = 0; y < h; y++)
+            memcpy(out + (size_t)c*wh + (size_t)y*w,
+                   pix + (size_t)c*W*H + (size_t)(y+oy)*W + ox,
+                   sizeof(float) * (size_t)w);
+    return out;
+}
+
+static int mt_pic_patch(mt_gguf_file *f){
+    mt_gguf_tensor_info *t = mt_gguf_find_tensor(f, "mmproj.patch_embed.weight");
+    if(!t) t = mt_gguf_find_tensor(f, "mmproj.vision_model.patch_embed.weight");
+    if(t && t->n_dims == 4 && t->dims[0] > 0 && t->dims[0] <= 64) return (int)t->dims[0];
+    return 0;
+}
+
 int main(int argc, char **argv){
     mt_crash_dbg_install();
     mt_cli_args a;
@@ -393,6 +474,12 @@ int main(int argc, char **argv){
         setenv("MT_Q5R", "3", 1);
 #if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
         fprintf(stderr, "note: -Rr 4bit only applies to the ARM NEON repack path; ignored here\n");
+#endif
+    }
+    if(a.w4 > 0){
+        setenv("MT_W4", a.w4 == 1 ? "1" : "2", 1);
+#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
+        fprintf(stderr, "note: -Rw only applies to the ARM NEON repack path; ignored here\n");
 #endif
     }
 
@@ -584,7 +671,7 @@ int main(int argc, char **argv){
 
     int pos = 0;
     float *logits = NULL;
-    int _pb = a.prefill_batch > 0 ? a.prefill_batch : 32;
+    int _pb = a.prefill_batch > 0 ? a.prefill_batch : auto_prefill_batch(&cfg);
 
     mt_forward_k16_prebuild(f, cfg.n_layers, cfg.n_embd, cfg.n_ff);
     mt_forward_i8_prebuild(f, cfg.n_layers, cfg.n_embd, cfg.n_ff);
@@ -638,6 +725,8 @@ int main(int argc, char **argv){
     pthread_join(ltid, NULL);
 
     mt_forward_prerepack(f);
+
+    int has_vision = mt_vision_available(f);
 
     { const char *we = getenv("MT_WARMUP");
       if(we && atoi(we) > 0) mt_ref_warmup(a.threads > 0 ? a.threads : 4, atoi(we)); }
@@ -710,9 +799,28 @@ int main(int argc, char **argv){
         }
         if(!strcmp(line, "/help")){
             printf("/clear /info /save <path> /load <path> /help /exit\n");
+            printf("picture: [picture:/path/to.jpg] your question\n");
             mt_shell_prompt();
             continue;
         }
+
+        char *pic_path[MT_PIC_MAX];
+        int n_pic = 0;
+        char *pic_clean = NULL;
+        if(strstr(line, "[picture:")){
+            n_pic = mt_pic_parse(line, pic_path, MT_PIC_MAX, &pic_clean);
+            if(n_pic < 0){ n_pic = 0; free(pic_clean); pic_clean = NULL; }
+        }
+        if(n_pic > 0 && !has_vision){
+            printf("<不支持图片输入>\n");
+            fflush(stdout);
+            for(int i = 0; i < n_pic; i++) free(pic_path[i]);
+            free(pic_clean);
+            mt_shell_prompt();
+            continue;
+        }
+        const char *msg = pic_clean ? pic_clean : line;
+        if(n_pic > 0 && msg[0] == 0) msg = "描述这张图片。";
 
         if(!is_tty){
             printf("%s\n", line);
@@ -721,19 +829,20 @@ int main(int argc, char **argv){
 
         /* Encode without clipping first (one token per byte at worst), then
            truncate to the context window + warn - never drop input silently. */
-        size_t enc_sz = strlen(line) + 32;
+        size_t enc_sz = strlen(msg) + 32;
         if(enc_sz > (size_t)INT_MAX) enc_sz = (size_t)INT_MAX;
         int cap_ids = (int)enc_sz;
         if(cap_ids < (a.ctx > 16 ? a.ctx : 16)) cap_ids = (a.ctx > 16 ? a.ctx : 16);
         int *u_ids = (int*)malloc((size_t)cap_ids * sizeof(int));
         if(!u_ids){ fprintf(stderr, "error: out of memory\n"); break; }
-        int n_u = 0;
+        int n_u = 0, n_pre = 0;
         if(use_chatml){
 #define U_PUSH(v) do{ if(n_u < cap_ids) u_ids[n_u++] = (v); }while(0)
 #define U_ENC(s)  do{ if(n_u < cap_ids) n_u += mt_bpe_encode(bpe, (s), u_ids + n_u, cap_ids - n_u); }while(0)
             U_PUSH(cfg.tok_im_start);
             U_ENC("user\n");
-            U_ENC(line);
+            n_pre = n_u;
+            U_ENC(msg);
             U_PUSH(cfg.tok_im_end);
             U_ENC("\n");
             U_PUSH(cfg.tok_im_start);
@@ -741,14 +850,18 @@ int main(int argc, char **argv){
 #undef U_PUSH
 #undef U_ENC
         } else {
-            size_t bl = strlen(line) + 32;
-            char *ub = (char*)malloc(bl);
-            if(!ub){ free(u_ids); fprintf(stderr, "error: out of memory\n"); break; }
-            snprintf(ub, bl, "User: %s\nAssistant:", line);
-            n_u = mt_bpe_encode(bpe, ub, u_ids, cap_ids);
-            free(ub);
+            n_u = mt_bpe_encode(bpe, "User: ", u_ids, cap_ids);
+            if(n_u < 0) n_u = 0;
+            n_pre = n_u;
+            if(n_u < cap_ids) n_u += mt_bpe_encode(bpe, msg, u_ids + n_u, cap_ids - n_u);
+            if(n_u < cap_ids) n_u += mt_bpe_encode(bpe, "\nAssistant:", u_ids + n_u, cap_ids - n_u);
         }
-        if(n_u <= 0){ free(u_ids); fprintf(stderr,"encode failed\n"); mt_shell_prompt(); continue; }
+        if(n_u <= 0){
+            free(u_ids);
+            for(int i = 0; i < n_pic; i++) free(pic_path[i]);
+            free(pic_clean);
+            fprintf(stderr,"encode failed\n"); mt_shell_prompt(); continue;
+        }
 
         /* same policy as the HTTP server: keep head 64 + tail, drop the middle */
         {
@@ -762,6 +875,7 @@ int main(int argc, char **argv){
                 int dropped = n_u - keep;
                 memmove(u_ids + head, u_ids + n_u - tail, (size_t)tail * sizeof(int));
                 n_u = head + tail;
+                if(n_pre > head) n_pre = 0;
                 fprintf(stderr, MTC_WARN "[ctx]" MTC_RST
                         " prompt truncated: kept head=%d tail=%d, dropped=%d tokens (ctx=%d)\n",
                         head, tail, dropped, a.ctx);
@@ -769,6 +883,42 @@ int main(int argc, char **argv){
         }
 
         pthread_mutex_lock(&g_http_gen.lock);
+
+        float *pic_emb[MT_PIC_MAX];
+        int n_emb = 0;
+        if(n_pic > 0){
+            int pp = mt_pic_patch(f);
+            if(pp <= 0) pp = 16;
+            for(int i = 0; i < n_pic; i++){
+                int W = 0, H = 0;
+                float *pix = mt_image_load(pic_path[i], &W, &H);
+                if(!pix){
+                    fprintf(stderr, "[picture] 无法读取图片: %s\n", pic_path[i]);
+                    continue;
+                }
+                int fw = W, fh = H;
+                float *fit = mt_pic_fit(pix, W, H, pp, &fw, &fh);
+                if(!fit){
+                    fprintf(stderr, "[picture] 图片尺寸无效: %s (%dx%d, patch=%d)\n",
+                            pic_path[i], W, H, pp);
+                    free(pix); continue;
+                }
+                float *emb = (float*)malloc(sizeof(float) * (size_t)cfg.n_embd);
+                int dim = 0, ntok = 0;
+                int vr = emb ? mt_vision_forward(f, fit, fw, fh, emb, cfg.n_embd, &dim, &ntok) : -1;
+                if(fit != pix) free(fit);
+                free(pix);
+                if(vr != 0 || dim != cfg.n_embd){
+                    fprintf(stderr, "[picture] 视觉编码失败: %s (dim=%d, n_embd=%d)\n",
+                            pic_path[i], dim, cfg.n_embd);
+                    free(emb); continue;
+                }
+                if(a.dev)
+                    fprintf(stderr, "[picture] %s %dx%d patch_tokens=%d emb=%d\n",
+                            pic_path[i], fw, fh, ntok, dim);
+                pic_emb[n_emb++] = emb;
+            }
+        }
 
         struct timespec t0, t1;
         double pf_ms = 0.0;
@@ -786,7 +936,23 @@ int main(int argc, char **argv){
 #ifdef MT_PF_PROF
             g_mm_ms = 0.0; g_mm_prof = a.dev ? 1 : 0;
 #endif
-            logits = mt_prefill_run(f, &cfg, kv, u_ids, n_u, &pos, _pb, a.ctx, logits);
+            if(n_emb > 0){
+                if(n_pre > n_u) n_pre = n_u;
+                if(logits){ free(logits); logits = NULL; }
+                if(n_pre > 0)
+                    logits = mt_prefill_run(f, &cfg, kv, u_ids, n_pre, &pos, _pb, a.ctx, logits);
+                for(int i = 0; i < n_emb && pos < a.ctx - 2; i++){
+                    free(logits); logits = NULL;
+                    logits = mt_forward_step_embed(f, &cfg, kv, pic_emb[i], pos);
+                    if(!logits){ gen_ok = 0; break; }
+                    pos++;
+                }
+                if(gen_ok && n_u > n_pre)
+                    logits = mt_prefill_run(f, &cfg, kv, u_ids + n_pre, n_u - n_pre,
+                                            &pos, _pb, a.ctx, logits);
+            } else {
+                logits = mt_prefill_run(f, &cfg, kv, u_ids, n_u, &pos, _pb, a.ctx, logits);
+            }
 #ifdef MT_PF_PROF
             g_mm_prof = 0;
 #endif
@@ -817,6 +983,9 @@ int main(int argc, char **argv){
         }
         if(a.cand > 0 && logits) mt_cand_update(logits, cfg.vocab_size, a.cand);
         free(u_ids); u_ids = NULL;
+        for(int i = 0; i < n_pic; i++) free(pic_path[i]);
+        free(pic_clean); pic_clean = NULL;
+        for(int i = 0; i < n_emb; i++) free(pic_emb[i]);
 
         int n_out = 0;
         int *out_ids = NULL;

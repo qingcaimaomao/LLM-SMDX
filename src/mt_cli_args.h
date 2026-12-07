@@ -34,6 +34,7 @@ typedef struct {
     int   rq_x8;
     int   rr_ffn;
     int   q4l;
+    int   w4;
     int   cand;
     int   cand_refresh;
     int   http;

@@ -22,11 +22,12 @@ void mt_args_default(mt_cli_args *a){
     a->n_predict    = 256;
     a->repeat_penalty = 1.1f;
     a->repeat_last_n  = 64;
-    a->prefill_batch = 64;
+    a->prefill_batch = 0;
     a->think        = 0;
     a->http         = 0;
     a->rr_bits      = 5;
     a->rr_ffn       = 5;
+    a->w4           = 0;
     a->q4l          = -1;
     a->cand         = 0;
     a->cand_refresh = 16;
@@ -53,7 +54,7 @@ void mt_args_help(void){
         "  " MT_O "-t" MT_R " <N>           CPU threads / 核数                      " MT_D "[default min(4,核数)]" MT_R "\n"
         "               " MT_D "8 核同构机上实测 4 线程最快；再往上会被小核拖尾" MT_R "\n"
         "  " MT_O "-ctx" MT_R " <N>         context window, tokens                  " MT_D "[default 2048]" MT_R "\n"
-        "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default 32]" MT_R "\n"
+        "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default auto]" MT_R "\n"
         "  " MT_O "-no-mmap" MT_R "       load weights into heap, skip page cache\n"
         "\n" MT_S "BACKENDS" MT_R "\n"
         "  " MT_O "-gpu" MT_R " <N>         offload N layers to GPU backend         " MT_D "[default 0]" MT_R "\n"
@@ -85,6 +86,8 @@ void mt_args_help(void){
         "  " MT_O "-Rr" MT_R " <4bit|5bit>  Q5_0 权重重排精度                         " MT_D "[default 5bit]" MT_R "\n"
         "               " MT_D "4bit 少读约 1/4 字节，但会改变数值（重新量化）" MT_R "\n"
         "  " MT_O "-Rrffn" MT_R " <4bit|5bit>  ffn_down(Q6_K) 是否也压 int4            " MT_D "[default 5bit]" MT_R "\n"
+        "  " MT_O "-Rw" MT_R " <off|ffn|all> 权重压成 int4 4-row (4.5bit/值)         " MT_D "[default off]" MT_R "\n"
+        "               " MT_D "ffn 只压 FFN gate/up/down；all 再加注意力和词表头" MT_R "\n"
         "  " MT_O "-Rq" MT_R " <8bit|off>  Q4_K/Q6_K 展宽为 1 字节/值走 VNNI          " MT_D "[default off]" MT_R "\n"
         "  " MT_O "-Rk" MT_R " <off|all|ffn> Q4_K-lite 缓存(3.97bit/值)              " MT_D "[default off]" MT_R "\n"
         "               " MT_D "ffn 只压 FFN gate/up，质量风险最小；all 含输出层" MT_R "\n"
@@ -161,6 +164,14 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
             if(!strcmp(v,"4bit")||!strcmp(v,"4")) a->rr_ffn = 4;
             else if(!strcmp(v,"5bit")||!strcmp(v,"5")) a->rr_ffn = 5;
             else { fprintf(stderr,"-Rrffn must be 4bit or 5bit, got: %s\n", v); return -1; }
+            continue;
+        }
+        if(!strcmp(k,"-Rw") && i+1<argc){
+            const char *v = argv[++i];
+            if(!strcmp(v,"off")||!strcmp(v,"0")) a->w4 = 0;
+            else if(!strcmp(v,"ffn")||!strcmp(v,"1")) a->w4 = 1;
+            else if(!strcmp(v,"all")||!strcmp(v,"2")) a->w4 = 2;
+            else { fprintf(stderr,"-Rw must be off, ffn or all, got: %s\n", v); return -1; }
             continue;
         }
         if(!strcmp(k,"-Rq") && i+1<argc){

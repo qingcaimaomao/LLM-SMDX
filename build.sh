@@ -504,7 +504,8 @@ objs_of() {
 COMMON_OBJS=$(objs_of "$COMMON_SRCS")
 CLI_OBJS=$(objs_of "$CLI_SRCS")
 
-$CC $COMMON_OBJS $CLI_OBJS -o build/llm-smdx-cli -lm -pthread -ldl $GPU_LIBS $RPA $EXPORT $LDFLAGS \
+$CC $COMMON_OBJS $CLI_OBJS $(obj_of src/mt_vision.c) $(obj_of src/mt_image.c) \
+    -o build/llm-smdx-cli -lm -pthread -ldl $GPU_LIBS $RPA $EXPORT $IMG_LIBS $LDFLAGS \
     || die "failed to build LLM-SMDX"
 
 $CC $COMMON_OBJS $(obj_of src/mt_http.c) -o build/llm-smdx-http \

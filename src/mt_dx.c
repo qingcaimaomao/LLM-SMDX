@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 #define DX_NS (MT_DX_BLK / 32)
 
@@ -270,8 +273,10 @@ const void *mt_dx_q4k_cache(const void *W, uint32_t type, int rows, int cols, in
     int cp = ((cols + QK_K - 1) / QK_K) * QK_K;
     int nb = cp / QK_K;
     int lite = 0;
+#if defined(__x86_64__) || defined(__i386__)
     { const char *e = getenv("MT_DX_Q4L");
       if(e && (atoi(e) == 1 || (!strcmp(e, "ffn") && rows >= 4000 && rows < 10000))) lite = 1; }
+#endif
     size_t stride = lite ? (size_t)nb * sizeof(block_q4kl) : (size_t)nb * sizeof(block_q4_K);
     for(int i = 0; i < g_dx_q4c_n; i++)
         if(g_dx_q4c[i].W == W && g_dx_q4c[i].rows == rows && g_dx_q4c[i].cols == cols){
@@ -498,6 +503,163 @@ MT_DX_AVX2 static inline void dx_dot2_avx2(uint32_t type, const uint8_t *r0,
 }
 #endif
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#define MT_DX_NEON 1
+static uint8x16_t dx_get_u8(const uint8_t *p, int w){
+    if(w == 4){
+        uint8x8_t v = vld1_u8(p);
+        uint8x8x2_t z = vzip_u8(vand_u8(v, vdup_n_u8(0x0f)), vshr_n_u8(v, 4));
+        return vcombine_u8(z.val[0], z.val[1]);
+    }
+    if(w == 8) return vld1q_u8(p);
+    if(w == 2){
+        uint8_t b8[8];
+        memcpy(b8, p, 4);
+        uint8x8_t v = vld1_u8(b8);
+        uint8x8_t m = vdup_n_u8(3);
+        uint8x8_t xa = vand_u8(v, m);
+        uint8x8_t xb = vand_u8(vshr_n_u8(v, 2), m);
+        uint8x8_t xc = vand_u8(vshr_n_u8(v, 4), m);
+        uint8x8_t xd = vshr_n_u8(v, 6);
+        uint8x8x2_t ac = vzip_u8(xa, xc);
+        uint8x8x2_t bd = vzip_u8(xb, xd);
+        uint8x8x2_t r0 = vzip_u8(ac.val[0], bd.val[0]);
+        return vcombine_u8(r0.val[0], r0.val[1]);
+    }
+    uint64_t buf = 0;
+    int bits = 0, o = 0;
+    uint32_t mask = (w >= 8) ? 0xffu : ((1u << w) - 1u);
+    uint8_t q[16];
+    for(int i = 0; i < 16; i++){
+        while(bits < w){ buf |= (uint64_t)p[o++] << bits; bits += 8; }
+        q[i] = (uint8_t)(buf & mask);
+        buf >>= w; bits -= w;
+    }
+    return vld1q_u8(q);
+}
+
+static inline int32x4_t dx_dot16_acc(uint8x16_t q, const int8_t *a){
+    int16x8_t p0 = vmulq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(q))),
+                             vmovl_s8(vld1_s8(a)));
+    int16x8_t p1 = vmulq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(q))),
+                             vmovl_s8(vld1_s8(a + 8)));
+    return vpadalq_s16(vpadalq_s16(vdupq_n_s32(0), p0), p1);
+}
+
+static inline int32x4_t dx_dot16_q16(uint8x16_t q, int16x8_t a0, int16x8_t a1){
+    int16x8_t p0 = vmulq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(q))), a0);
+    int16x8_t p1 = vmulq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(q))), a1);
+    return vpadalq_s16(vpadalq_s16(vdupq_n_s32(0), p0), p1);
+}
+
+static float dx_dot_neon(uint32_t type, const uint8_t *row, const block_q8_K *a, int nb){
+    int A, B;
+    if(mt_dx_bits(type, &A, &B) != 0) return 0.f;
+    int sub = 3 + 2 * A + 2 * B;
+    int bsz = 4 + DX_NS * sub;
+    float acc = 0.f;
+    for(int blk = 0; blk < nb; blk++){
+        const uint8_t *bp = row + (size_t)blk * (size_t)bsz;
+        uint16_t hd, hm;
+        memcpy(&hd, bp, 2);
+        memcpy(&hm, bp + 2, 2);
+        float d = fp16_to_fp32(hd);
+        float dm = fp16_to_fp32(hm);
+        const block_q8_K *ab = a + (size_t)(blk * MT_DX_BLK) / 256;
+        int aoff = (blk * MT_DX_BLK) % 256;
+        const int16_t *bs = ab->bsums + aoff / 16;
+        const int8_t *av = ab->qs + aoff;
+        int32x4_t accl = vdupq_n_s32(0), acch = vdupq_n_s32(0);
+        int bias_i = 0;
+        for(int s8 = 0; s8 < DX_NS; s8++){
+            const uint8_t *sp = bp + 4 + (size_t)s8 * sub;
+            int h = sp[0];
+            int cA = sp[1] >> 4, mA = sp[1] & 15;
+            int cB = sp[2 + 2 * A] >> 4, mB = sp[2 + 2 * A] & 15;
+            int cf = h ? cB : cA, cs = h ? cA : cB;
+            int mf = h ? mB : mA, ms = h ? mA : mB;
+            uint8x16_t qa = dx_get_u8(sp + 2, A);
+            uint8x16_t qb = dx_get_u8(sp + 3 + 2 * A, B);
+            uint8x16_t ql = h ? qb : qa;
+            uint8x16_t qh = h ? qa : qb;
+            const int8_t *a0 = av + s8 * 32;
+            int32x4_t pl = dx_dot16_acc(ql, a0);
+            int32x4_t ph = dx_dot16_acc(qh, a0 + 16);
+            accl = vmlaq_s32(accl, pl, vdupq_n_s32(cf));
+            acch = vmlaq_s32(acch, ph, vdupq_n_s32(cs));
+            bias_i += mf * bs[s8 * 2] + ms * bs[s8 * 2 + 1];
+        }
+        float bacc = (float)vaddvq_s32(vaddq_s32(accl, acch)) * d - (float)bias_i * dm;
+        acc += bacc * ab->d;
+    }
+    return acc;
+}
+
+static void dx_dot2_neon(uint32_t type, const uint8_t *r0, const uint8_t *r1,
+                         const block_q8_K *a, int nb, float *o0, float *o1){
+    int A, B;
+    if(mt_dx_bits(type, &A, &B) != 0){ *o0 = *o1 = 0.f; return; }
+    int sub = 3 + 2 * A + 2 * B;
+    int bsz = 4 + DX_NS * sub;
+    float acc0 = 0.f, acc1 = 0.f;
+    for(int blk = 0; blk < nb; blk++){
+        const uint8_t *bp0 = r0 + (size_t)blk * (size_t)bsz;
+        const uint8_t *bp1 = r1 + (size_t)blk * (size_t)bsz;
+        if(blk + 16 < nb){
+            __builtin_prefetch(bp0 + (size_t)16 * bsz, 0, 3);
+            __builtin_prefetch(bp1 + (size_t)16 * bsz, 0, 3);
+        }
+        uint16_t hd0, hm0, hd1, hm1;
+        memcpy(&hd0, bp0, 2); memcpy(&hm0, bp0 + 2, 2);
+        memcpy(&hd1, bp1, 2); memcpy(&hm1, bp1 + 2, 2);
+        float d0 = fp16_to_fp32(hd0), dm0 = fp16_to_fp32(hm0);
+        float d1 = fp16_to_fp32(hd1), dm1 = fp16_to_fp32(hm1);
+        const block_q8_K *ab = a + (size_t)(blk * MT_DX_BLK) / 256;
+        int aoff = (blk * MT_DX_BLK) % 256;
+        const int16_t *bs = ab->bsums + aoff / 16;
+        const int8_t *av = ab->qs + aoff;
+        int32x4_t al0 = vdupq_n_s32(0), ah0 = vdupq_n_s32(0);
+        int32x4_t al1 = vdupq_n_s32(0), ah1 = vdupq_n_s32(0);
+        int bias0 = 0, bias1 = 0;
+        for(int s8 = 0; s8 < DX_NS; s8++){
+            const uint8_t *sp0 = bp0 + 4 + (size_t)s8 * sub;
+            const uint8_t *sp1 = bp1 + 4 + (size_t)s8 * sub;
+            int h0 = sp0[0], h1 = sp1[0];
+            int cA0 = sp0[1] >> 4, mA0 = sp0[1] & 15;
+            int cB0 = sp0[2 + 2 * A] >> 4, mB0 = sp0[2 + 2 * A] & 15;
+            int cA1 = sp1[1] >> 4, mA1 = sp1[1] & 15;
+            int cB1 = sp1[2 + 2 * A] >> 4, mB1 = sp1[2 + 2 * A] & 15;
+            int cf0 = h0 ? cB0 : cA0, cs0 = h0 ? cA0 : cB0;
+            int mf0 = h0 ? mB0 : mA0, ms0 = h0 ? mA0 : mB0;
+            int cf1 = h1 ? cB1 : cA1, cs1 = h1 ? cA1 : cB1;
+            int mf1 = h1 ? mB1 : mA1, ms1 = h1 ? mA1 : mB1;
+            uint8x16_t qa0 = dx_get_u8(sp0 + 2, A);
+            uint8x16_t qb0 = dx_get_u8(sp0 + 3 + 2 * A, B);
+            uint8x16_t qa1 = dx_get_u8(sp1 + 2, A);
+            uint8x16_t qb1 = dx_get_u8(sp1 + 3 + 2 * A, B);
+            uint8x16_t ql0 = h0 ? qb0 : qa0, qh0 = h0 ? qa0 : qb0;
+            uint8x16_t ql1 = h1 ? qb1 : qa1, qh1 = h1 ? qa1 : qb1;
+            const int8_t *a0 = av + s8 * 32;
+            int16x8_t a_lo0 = vmovl_s8(vld1_s8(a0));
+            int16x8_t a_lo1 = vmovl_s8(vld1_s8(a0 + 8));
+            int16x8_t a_hi0 = vmovl_s8(vld1_s8(a0 + 16));
+            int16x8_t a_hi1 = vmovl_s8(vld1_s8(a0 + 24));
+            al0 = vmlaq_s32(al0, dx_dot16_q16(ql0, a_lo0, a_lo1), vdupq_n_s32(cf0));
+            ah0 = vmlaq_s32(ah0, dx_dot16_q16(qh0, a_hi0, a_hi1), vdupq_n_s32(cs0));
+            al1 = vmlaq_s32(al1, dx_dot16_q16(ql1, a_lo0, a_lo1), vdupq_n_s32(cf1));
+            ah1 = vmlaq_s32(ah1, dx_dot16_q16(qh1, a_hi0, a_hi1), vdupq_n_s32(cs1));
+            bias0 += mf0 * bs[s8 * 2] + ms0 * bs[s8 * 2 + 1];
+            bias1 += mf1 * bs[s8 * 2] + ms1 * bs[s8 * 2 + 1];
+        }
+        acc0 += ((float)vaddvq_s32(vaddq_s32(al0, ah0)) * d0 - (float)bias0 * dm0) * ab->d;
+        acc1 += ((float)vaddvq_s32(vaddq_s32(al1, ah1)) * d1 - (float)bias1 * dm1) * ab->d;
+    }
+    *o0 = acc0; *o1 = acc1;
+}
+#else
+#define MT_DX_NEON 0
+#endif
+
 int mt_dx_dot2(uint32_t type, const uint8_t *r0, const uint8_t *r1,
                const block_q8_K *a, int nb, float *o0, float *o1){
     int A, B;
@@ -507,6 +669,16 @@ int mt_dx_dot2(uint32_t type, const uint8_t *r0, const uint8_t *r1,
         dx_lut_init();
         dx_dot2_avx2(type, r0, r1, a, nb, A, B, o0, o1);
         return 0;
+    }
+#endif
+#if MT_DX_NEON
+    if(A <= 8 && B <= 8){
+        static int scalar2 = -1;
+        if(scalar2 < 0){ const char *e = getenv("MT_DX_SCALAR"); scalar2 = (e && e[0] == '1') ? 1 : 0; }
+        if(!scalar2){
+            dx_dot2_neon(type, r0, r1, a, nb, o0, o1);
+            return 0;
+        }
     }
 #endif
     *o0 = mt_dx_dot(type, r0, a, nb);
@@ -523,6 +695,13 @@ float mt_dx_dot(uint32_t type, const uint8_t *row, const block_q8_K *a, int nb){
         return dx_dot_avx2(type, row, a, nb);
     }
 #endif
+#if MT_DX_NEON
+    if(A <= 8 && B <= 8){
+        static int scalar = -1;
+        if(scalar < 0){ const char *e = getenv("MT_DX_SCALAR"); scalar = (e && e[0] == '1') ? 1 : 0; }
+        if(!scalar) return dx_dot_neon(type, row, a, nb);
+    }
+#endif
     int sub = 3 + 2 * A + 2 * B;
     int bsz = 4 + DX_NS * sub;
     int qa[16], qb[16];
@@ -532,8 +711,8 @@ float mt_dx_dot(uint32_t type, const uint8_t *row, const block_q8_K *a, int nb){
         uint16_t hd, hm;
         memcpy(&hd, bp, 2);
         memcpy(&hm, bp + 2, 2);
-        float d = dx_h2f(hd);
-        float dm = dx_h2f(hm);
+        float d = fp16_to_fp32(hd);
+        float dm = fp16_to_fp32(hm);
         const block_q8_K *ab = a + (size_t)(blk * MT_DX_BLK) / 256;
         int aoff = (blk * MT_DX_BLK) % 256;
         const int16_t *bs = ab->bsums + aoff / 16;
