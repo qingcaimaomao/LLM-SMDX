@@ -408,11 +408,11 @@ fi
 
 COMMON_SRCS="src/mt_gguf.c src/mt_quant.c src/mt_ref.c src/mt_forward.c src/mt_kv.c \
     src/mt_sampler.c src/mt_bpe.c src/mt_neon.c src/mt_family.c src/mt_log.c \
-    src/mt_zip.c src/mt_mtmd.c src/mt_json.c src/mt_npu.c src/mt_nnapi.c \
+    src/mt_mtmd.c src/mt_json.c src/mt_npu.c src/mt_nnapi.c \
     src/mt_simd_x86.c src/mt_dx.c src/mt_quantize.c $GPU_SRC"
-CLI_SRCS="src/mt_cli_args.c src/mt_cli_shell.c src/mt_llm_cli.c src/mt_cli_http.c"
+CLI_SRCS="src/mt_cli_args.c src/mt_cli_shell.c src/mt_llm_cli.c src/mt_cli_http.c src/mt_ep.c src/mt_zip.c"
 EXTRA_SRCS="src/mt_http.c src/mt_completion.c src/mt_mtmd_tool.c \
-    src/mt_mtmd_unpack.c src/mt_weight.c \
+    src/mt_weight.c \
     src/mt_npu_test.c src/mt_vision.c src/mt_image.c src/mt_mm_tool.c"
 if [ "$GPU" = 1 ]; then
     GPU_CHECK_SRC="src/mt_gpu_check_gpu.c"
@@ -514,15 +514,11 @@ $CC $COMMON_OBJS $(obj_of src/mt_http.c) -o build/llm-smdx-http \
 $CC $COMMON_OBJS $(obj_of src/mt_completion.c) -o build/llm-smdx-completion \
     -lm -pthread -ldl $GPU_LIBS $RPA $EXPORT $LDFLAGS || die "failed to build llm-smdx-completion"
 
-MTMD_OBJS="$(obj_of src/mt_mtmd_tool.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_zip.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
+MTMD_OBJS="$(obj_of src/mt_mtmd_tool.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
 $CC $MTMD_OBJS -o build/llm-smdx-mtmd -lm $LDFLAGS >/dev/null 2>&1 \
     || die "failed to build llm-smdx-mtmd"
 
-UNPACK_OBJS="$(obj_of src/mt_mtmd_unpack.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_zip.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
-$CC $UNPACK_OBJS -o build/llm-smdx-gguf-mtmd -lm $LDFLAGS >/dev/null 2>&1 \
-    || die "failed to build llm-smdx-gguf-mtmd"
-
-WEIGHT_OBJS="$(obj_of src/mt_weight.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_zip.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
+WEIGHT_OBJS="$(obj_of src/mt_weight.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
 $CC $WEIGHT_OBJS -o build/llm-smdx-weight -lm $LDFLAGS \
     >/dev/null 2>&1 || die "failed to build llm-smdx-weight"
 

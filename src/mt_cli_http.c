@@ -22,6 +22,105 @@ static mt_cli_http_model g_mi;
 static int  g_have_mi = 0;
 static const char *g_key = NULL;    
 
+static char g_web_dir[512] = "web";
+static char g_web_lang[8]  = "cn";
+static int  g_web_on = 0;
+
+static void send_all(int fd, const char *buf, size_t len);
+
+void mt_cli_http_set_web(const char *dir, const char *lang){
+    if(dir && *dir) snprintf(g_web_dir, sizeof g_web_dir, "%s", dir);
+    else {
+        const char *env = getenv("MT_WEB_DIR");
+        if(env && *env) snprintf(g_web_dir, sizeof g_web_dir, "%s", env);
+    }
+    if(lang && (!strcmp(lang,"cn") || !strcmp(lang,"en")))
+        snprintf(g_web_lang, sizeof g_web_lang, "%s", lang);
+    g_web_on = 1;
+}
+
+static int send_static(int fd, const char *path){
+    FILE *fp = fopen(path, "rb");
+    if(!fp) return -1;
+    if(fseek(fp, 0, SEEK_END) != 0){ fclose(fp); return -1; }
+    long sz = ftell(fp);
+    if(sz < 0 || sz > (8 << 20)){ fclose(fp); return -1; }
+    rewind(fp);
+
+    const char *mime = "application/octet-stream";
+    const char *dot = strrchr(path, '.');
+    if(dot){
+        if(!strcmp(dot,".html")||!strcmp(dot,".htm")) mime = "text/html; charset=utf-8";
+        else if(!strcmp(dot,".css"))  mime = "text/css; charset=utf-8";
+        else if(!strcmp(dot,".js"))   mime = "application/javascript; charset=utf-8";
+        else if(!strcmp(dot,".json")) mime = "application/json; charset=utf-8";
+        else if(!strcmp(dot,".svg"))  mime = "image/svg+xml";
+        else if(!strcmp(dot,".png"))  mime = "image/png";
+        else if(!strcmp(dot,".ico"))  mime = "image/x-icon";
+    }
+    char hd[512];
+    int hn = snprintf(hd, sizeof hd,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %ld\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n\r\n", mime, sz);
+    send_all(fd, hd, (size_t)hn);
+
+    char buf[16384];
+    size_t r;
+    while((r = fread(buf, 1, sizeof buf, fp)) > 0) send_all(fd, buf, r);
+    fclose(fp);
+    return 0;
+}
+
+static int send_index(int fd){
+    char path[640];
+    snprintf(path, sizeof path, "%s/index.html", g_web_dir);
+    FILE *fp = fopen(path, "rb");
+    if(!fp) return -1;
+    if(fseek(fp, 0, SEEK_END) != 0){ fclose(fp); return -1; }
+    long sz = ftell(fp);
+    if(sz < 0 || sz > (8 << 20)){ fclose(fp); return -1; }
+    rewind(fp);
+    char *html = (char*)malloc((size_t)sz + 1);
+    if(!html){ fclose(fp); return -1; }
+    size_t got = fread(html, 1, (size_t)sz, fp);
+    fclose(fp);
+    html[got] = 0;
+
+    const char *tok = "__MT_LANG__";
+    size_t tl = strlen(tok), ll = strlen(g_web_lang);
+    int hits = 0;
+    for(const char *p = html; (p = strstr(p, tok)) != NULL; p += tl) hits++;
+    size_t outsz = got + (size_t)hits * ll + 1;
+    char *out = (char*)malloc(outsz);
+    if(!out){ free(html); return -1; }
+    size_t o = 0;
+    for(const char *p = html; *p; ){
+        const char *q = strstr(p, tok);
+        if(!q){ size_t n = strlen(p); memcpy(out + o, p, n); o += n; break; }
+        size_t n = (size_t)(q - p);
+        memcpy(out + o, p, n); o += n;
+        memcpy(out + o, g_web_lang, ll); o += ll;
+        p = q + tl;
+    }
+    out[o] = 0;
+    free(html);
+
+    char hd[512];
+    int hn = snprintf(hd, sizeof hd,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Content-Length: %zu\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n\r\n", o);
+    send_all(fd, hd, (size_t)hn);
+    send_all(fd, out, o);
+    free(out);
+    return 0;
+}
+
  
 
  
@@ -71,6 +170,72 @@ static void send_json(int fd, int code, const char *body){
         code, code == 200 ? "OK" : "Bad Request", strlen(body));
     send_all(fd, head, (size_t)hl);
     send_all(fd, body, strlen(body));
+}
+
+typedef struct {
+    int fd;
+    int is_chat;
+} sse_ctx;
+
+static void sse_chunk(int fd, const char *data, int len){
+    if(len <= 0) return;
+    char sz[32];
+    int n = snprintf(sz, sizeof sz, "%x\r\n", (unsigned)len);
+    send_all(fd, sz, (size_t)n);
+    send_all(fd, data, (size_t)len);
+    send_all(fd, "\r\n", 2);
+}
+
+static int sse_emit(void *ud, const char *token_text){
+    sse_ctx *sc = (sse_ctx*)ud;
+    if(!sc || !token_text || !*token_text) return 0;
+    char esc[2048], ev[2600];
+    json_escape(token_text, esc, (int)sizeof esc);
+    int el;
+    if(sc->is_chat)
+        el = snprintf(ev, sizeof ev,
+            "data: {\"id\":\"llm-smdx-chatcmpl\",\"object\":\"chat.completion.chunk\","
+            "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},"
+            "\"finish_reason\":null}]}\n\n", esc);
+    else
+        el = snprintf(ev, sizeof ev,
+            "data: {\"id\":\"llm-smdx-cmpl\",\"object\":\"text_completion.chunk\","
+            "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"text\":\"%s\","
+            "\"finish_reason\":null}]}\n\n", esc);
+    if(el <= 0 || el >= (int)sizeof ev) el = (int)sizeof ev - 1;
+    sse_chunk(sc->fd, ev, el);
+    return 0;
+}
+
+static void sse_headers(int fd){
+    static const char HDR[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Connection: keep-alive\r\n\r\n";
+    send_all(fd, HDR, sizeof(HDR) - 1);
+}
+
+static void sse_finish(int fd, int is_chat, int ntok, double tps){
+    char ev[640];
+    int el;
+    if(is_chat)
+        el = snprintf(ev, sizeof ev,
+            "data: {\"id\":\"llm-smdx-chatcmpl\",\"object\":\"chat.completion.chunk\","
+            "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"delta\":{},"
+            "\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":%d,"
+            "\"total_tokens\":%d,\"tokens_per_second\":%.2f}}\n\n", ntok, ntok, tps);
+    else
+        el = snprintf(ev, sizeof ev,
+            "data: {\"id\":\"llm-smdx-cmpl\",\"object\":\"text_completion.chunk\","
+            "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"text\":\"\","
+            "\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":%d,"
+            "\"total_tokens\":%d,\"tokens_per_second\":%.2f}}\n\n", ntok, ntok, tps);
+    if(el > 0 && el < (int)sizeof ev) sse_chunk(fd, ev, el);
+    sse_chunk(fd, "data: [DONE]\n\n", (int)sizeof("data: [DONE]\n\n") - 1);
+    send_all(fd, "0\r\n\r\n", 5);
 }
 
  
@@ -195,6 +360,28 @@ static void handle_conn(int fd){
         if(qm){ *qm = 0; query = qm + 1; }
     }
 
+    if(g_web_on && !strcmp(method, "GET")){
+        if(!strcmp(path, "/") || !strcmp(path, "/index.html")){
+            if(send_index(fd) == 0){ free(req); close(fd); return; }
+        } else if(path[0] == '/' && !strstr(path, "..") && !strstr(path, "/.")){
+            const char *p = path + 1;
+            size_t plen = strlen(p);
+            int ok_ext = 0;
+            static const char *allow[] = { ".css",".js",".json",".svg",".png",".ico",".html", NULL };
+            for(int ai = 0; allow[ai]; ai++){
+                size_t al = strlen(allow[ai]);
+                if(plen >= al && !strcmp(p + plen - al, allow[ai])){ ok_ext = 1; break; }
+            }
+            if(ok_ext && plen + sizeof(g_web_dir) + 2 < sizeof(path) + sizeof(g_web_dir)){
+                char full[640];
+                int fn = snprintf(full, sizeof full, "%s/%s", g_web_dir, p);
+                if(fn > 0 && (size_t)fn < sizeof full){
+                    if(send_static(fd, full) == 0){ free(req); close(fd); return; }
+                }
+            }
+        }
+    }
+
     if(!strcmp(method, "GET") &&
        (!strcmp(path, "/model") || !strcmp(path, "/v1/models"))){
         if(!authorized(req, query)){
@@ -298,7 +485,6 @@ static void handle_conn(int fd){
 
         int stream = 0, sr = mt_json_get_bool(j, "stream", &stream);
         if(sr < 0){ mt_json_free(j); send_json(fd, 400, "{\"error\":{\"message\":\"stream must be boolean\"}}"); free(req); close(fd); return; }
-        if(stream){ mt_json_free(j); send_json(fd, 400, "{\"error\":{\"message\":\"streaming not supported here; use llm-smdx-http\"}}"); free(req); close(fd); return; }
 
         int max_new = 0;
         int mr = mt_json_get_int(j, "max_tokens", &max_new);
@@ -313,23 +499,42 @@ static void handle_conn(int fd){
 
         char *out = (char*)calloc(1, 1 << 16);
         if(!out){ send_json(fd, 500, "{\"error\":{\"message\":\"oom\"}}"); free(req); close(fd); return; }
+        int is_chat = !strcmp(path, "/v1/chat/completions");
+        sse_ctx sc; sc.fd = fd; sc.is_chat = is_chat;
+        if(stream) sse_headers(fd);
+        double tps = 0.0;
         int ntok = 0;
-        if(g_fn) ntok = g_fn(g_ud, prompt, max_new, out, 1 << 16);
-        if(ntok == MT_CLI_HTTP_BUSY){
+        if(g_fn) ntok = g_fn(g_ud, prompt, max_new, out, 1 << 16,
+                             stream ? sse_emit : NULL, stream ? (void*)&sc : NULL, &tps);
+        if(ntok == MT_CLI_HTTP_BUSY || ntok < 0){
             /* 队列等待超时：503 + Retry-After，让客户端退避而不是无限挂着 */
-            const char *b = "{\"error\":{\"message\":\"server busy: queue wait timed out\"}}";
-            char hd[256];
-            int hn = snprintf(hd, sizeof hd,
-                "HTTP/1.1 503 Service Unavailable\r\n"
-                "Content-Type: application/json\r\n"
-                "Content-Length: %d\r\n"
-                "Retry-After: 1\r\n"
-                "Connection: close\r\n\r\n", (int)strlen(b));
-            send_all(fd, hd, hn); send_all(fd, b, (int)strlen(b));
+            const char *msg = (ntok == MT_CLI_HTTP_BUSY)
+                ? "server busy: queue wait timed out" : "generation failed (context full?)";
+            if(stream){
+                char ev[512];
+                int el = snprintf(ev, sizeof ev,
+                    "data: {\"error\":{\"message\":\"%s\"}}\n\n", msg);
+                if(el > 0 && el < (int)sizeof ev) sse_chunk(fd, ev, el);
+                sse_chunk(fd, "data: [DONE]\n\n", (int)sizeof("data: [DONE]\n\n") - 1);
+                send_all(fd, "0\r\n\r\n", 5);
+            } else if(ntok == MT_CLI_HTTP_BUSY){
+                const char *b = "{\"error\":{\"message\":\"server busy: queue wait timed out\"}}";
+                char hd[256];
+                int hn = snprintf(hd, sizeof hd,
+                    "HTTP/1.1 503 Service Unavailable\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: %d\r\n"
+                    "Retry-After: 1\r\n"
+                    "Connection: close\r\n\r\n", (int)strlen(b));
+                send_all(fd, hd, (size_t)hn); send_all(fd, b, (int)strlen(b));
+            } else {
+                send_json(fd, 500, "{\"error\":{\"message\":\"generation failed (context full?)\"}}");
+            }
             free(out); free(req); close(fd); return;
         }
-        if(ntok < 0){
-            send_json(fd, 500, "{\"error\":{\"message\":\"generation failed (context full?)\"}}");
+
+        if(stream){
+            sse_finish(fd, is_chat, ntok, tps);
             free(out); free(req); close(fd); return;
         }
 
@@ -341,20 +546,20 @@ static void handle_conn(int fd){
         long now = (long)time(NULL);
         /* hitting the token budget means truncated, not a natural stop */
         const char *fin = (ntok >= max_new) ? "length" : "stop";
-        if(!strcmp(path, "/v1/chat/completions")){
+        if(is_chat){
             snprintf(resp, 1 << 19,
                 "{\"id\":\"llm-smdx-chatcmpl-%ld\",\"object\":\"chat.completion\",\"created\":%ld,"
                 "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"message\":"
                 "{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"%s\"}],"
-                "\"usage\":{\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                now, now, esc, fin, ntok, ntok);
+                "\"usage\":{\"completion_tokens\":%d,\"total_tokens\":%d,\"tokens_per_second\":%.2f}}",
+                now, now, esc, fin, ntok, ntok, tps);
         } else {
             snprintf(resp, 1 << 19,
                 "{\"id\":\"llm-smdx-textcmpl-%ld\",\"object\":\"text_completion\",\"created\":%ld,"
                 "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"text\":\"%s\","
                 "\"finish_reason\":\"%s\"}],"
-                "\"usage\":{\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                now, now, esc, fin, ntok, ntok);
+                "\"usage\":{\"completion_tokens\":%d,\"total_tokens\":%d,\"tokens_per_second\":%.2f}}",
+                now, now, esc, fin, ntok, ntok, tps);
         }
         send_json(fd, 200, resp);
         free(esc); free(resp); free(out);

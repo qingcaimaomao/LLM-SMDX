@@ -12,6 +12,8 @@
 
 - 中文文档 [README-cn.md](README-cn.md)
 - English documentation [README-en.md](README-en.md)
+- 扩展包文档 [ep-cn.md](ep-cn.md)
+- Extension package documentation [ep-en.md](ep-en.md)
 
 ## 项目简介
 

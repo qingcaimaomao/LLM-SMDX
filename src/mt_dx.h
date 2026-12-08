@@ -24,8 +24,14 @@ int      mt_dx_quantize_row(const float *x, int cols, int a, int b, uint8_t *out
 void     mt_dx_dequant_row(uint32_t type, const void *src, float *dst, int64_t n);
 float    mt_dx_dot(uint32_t type, const uint8_t *row, const block_q8_K *a, int nb);
 const void *mt_dx_q4k_cache(const void *W, uint32_t type, int rows, int cols, int *padded_cols);
+int  mt_dx_q4c_register(const void *W, int rows, int cols, void *q4, size_t stride, int lite);
+void mt_dx_inner_parallel(int on);
 int      mt_dx_q4k_lite(const void *W);
+size_t   mt_dx_q4k_stride(const void *W);
 int      mt_dx_dot2(uint32_t type, const uint8_t *r0, const uint8_t *r1,
                    const block_q8_K *a, int nb, float *o0, float *o1);
+int      mt_dx_dot4(uint32_t type, const uint8_t *r0, const uint8_t *r1,
+                   const uint8_t *r2, const uint8_t *r3,
+                   const block_q8_K *a, int nb, float *o);
 
 #endif

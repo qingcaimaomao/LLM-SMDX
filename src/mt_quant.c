@@ -4,6 +4,7 @@
 #include "mt_dx.h"
 #include "mt_iq_tables.h"
 #include "mt_simd.h"
+#include <stdlib.h>
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define MT_Q_NEON 1
@@ -2407,6 +2408,8 @@ void mt_repack_f32_4rows_4bit(const float *w0, const float *w1,
                               uint8_t *dst, int cols, double *err2, double *sig2){
     const float *src[4] = { w0, w1, w2, w3 };
     int nblk = cols / 32;
+    static int slow = -1;
+    if(slow < 0){ const char *e = getenv("MT_RR4_SLOW"); slow = (e && e[0] == '1') ? 1 : 0; }
     for(int b = 0; b < nblk; b++){
         uint8_t *qp0 = dst + (size_t)b * MT_Q4R4_BLK;
         uint16_t *d4 = (uint16_t*)(qp0 + 64);
@@ -2414,21 +2417,22 @@ void mt_repack_f32_4rows_4bit(const float *w0, const float *w1,
             const float *v = src[r] + (size_t)b * 32;
             float amax = 0.f;
             for(int j = 0; j < 32; j++){ float a = fabsf(v[j]); if(a > amax) amax = a; }
-            int s[32];
             float dq = 0.f;
             if(amax > 0.f){
                 dq = amax / 7.0f;
-                for(int it = 0; it < 2; it++){
-                    float num = 0.f, den = 0.f;
-                    for(int j = 0; j < 32; j++){
-                        int q = (int)lrintf(v[j] / dq);
-                        if(q < -8) q = -8; else if(q > 7) q = 7;
-                        s[j] = q; num += v[j] * (float)q; den += (float)(q * q);
+                if(slow){
+                    for(int it = 0; it < 2; it++){
+                        float num = 0.f, den = 0.f;
+                        for(int j = 0; j < 32; j++){
+                            int q = (int)lrintf(v[j] / dq);
+                            if(q < -8) q = -8; else if(q > 7) q = 7;
+                            num += v[j] * (float)q; den += (float)(q * q);
+                        }
+                        if(den <= 0.f) break;
+                        float nd = num / den;
+                        if(fabsf(nd - dq) <= 1e-6f * fabsf(dq)) break;
+                        dq = nd;
                     }
-                    if(den <= 0.f) break;
-                    float nd = num / den;
-                    if(fabsf(nd - dq) <= 1e-6f * fabsf(dq)){ dq = nd; break; }
-                    dq = nd;
                 }
             }
             uint8_t *qp = qp0 + r * 16;

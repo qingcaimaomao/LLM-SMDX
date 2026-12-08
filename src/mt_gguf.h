@@ -41,6 +41,7 @@ typedef struct {
     size_t    q4_bytes;
     void     *q5r_cache;
     size_t    q5r_bytes;
+    int       q5r_borrowed;
 } mt_gguf_tensor_info;
 
 typedef struct {

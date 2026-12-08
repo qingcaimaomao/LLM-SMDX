@@ -399,6 +399,21 @@ static void *mt_mv_worker(void *p){
 #endif
         if(st == 1 && t->a_k && mt_dx_is(t->type)){
             int r = t->row_start;
+#if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
+            for(; r + 3 < t->row_end; r += 4){
+                const uint8_t *row0 = Wb + (size_t)r * rstride;
+                float o4[4];
+                if(mt_dx_dot4(t->type, row0, row0 + rstride, row0 + 2 * rstride,
+                              row0 + 3 * rstride, t->a_k, nblk, o4) == 0){
+                    t->y[r] = o4[0]; t->y[r+1] = o4[1];
+                    t->y[r+2] = o4[2]; t->y[r+3] = o4[3];
+                } else {
+                    for(int k = 0; k < 4; k++)
+                        t->y[r+k] = vec_dot_dispatch(Wb + (size_t)(r+k) * rstride,
+                                                     t->type, t->a_k, t->a_0, nblk);
+                }
+            }
+#endif
             for(; r + 1 < t->row_end; r += 2){
                 const uint8_t *row0 = Wb + (size_t)r * rstride;
                 const uint8_t *row1 = row0 + rstride;
@@ -706,10 +721,14 @@ static void mt_logline(const char *s){ mt_log_emit("%s", s); }
 static int mt_cpu_cap(void);
 
 static void mt_pool_init(int n){
-    mt_bind_big();
-    mt_record_allowed_cpus();
+    static int s_setup_n = -1;
     if(n > MT_MAX_WORKERS) n = MT_MAX_WORKERS;
     if(n < 1) n = 1;
+    if(n == s_setup_n) return;
+    s_setup_n = n;
+
+    mt_bind_big();
+    mt_record_allowed_cpus();
     if(getenv("MT_NO_CPUCAP") == NULL){
         int c = mt_cpu_cap();
         if(c > 0 && n > c) n = c;

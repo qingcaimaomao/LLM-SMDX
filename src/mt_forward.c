@@ -511,14 +511,23 @@ float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
 
         double _sr0 = _now_ms();
         snprintf(nm,sizeof(nm),"blk.%d.attn_q.bias",l);
-        float *b = deq_tensor(f, mt_gguf_find_tensor(f,nm));
-        if(b){ for(int i=0;i<n_heads*head_dim;i++) q[i]+=b[i]; free(b); }
+        { const float *b = deq_tensor_borrow(f, mt_gguf_find_tensor(f,nm));
+          float *b_own = NULL;
+          if(!b){ b_own = deq_tensor(f, mt_gguf_find_tensor(f,nm)); b = b_own; }
+          if(b){ for(int i=0;i<n_heads*head_dim;i++) q[i]+=b[i]; }
+          free(b_own); }
         snprintf(nm,sizeof(nm),"blk.%d.attn_k.bias",l);
-        b = deq_tensor(f, mt_gguf_find_tensor(f,nm));
-        if(b){ for(int i=0;i<kv_dim;i++) k[i]+=b[i]; free(b); }
+        { const float *b = deq_tensor_borrow(f, mt_gguf_find_tensor(f,nm));
+          float *b_own = NULL;
+          if(!b){ b_own = deq_tensor(f, mt_gguf_find_tensor(f,nm)); b = b_own; }
+          if(b){ for(int i=0;i<kv_dim;i++) k[i]+=b[i]; }
+          free(b_own); }
         snprintf(nm,sizeof(nm),"blk.%d.attn_v.bias",l);
-        b = deq_tensor(f, mt_gguf_find_tensor(f,nm));
-        if(b){ for(int i=0;i<kv_dim;i++) v[i]+=b[i]; free(b); }
+        { const float *b = deq_tensor_borrow(f, mt_gguf_find_tensor(f,nm));
+          float *b_own = NULL;
+          if(!b){ b_own = deq_tensor(f, mt_gguf_find_tensor(f,nm)); b = b_own; }
+          if(b){ for(int i=0;i<kv_dim;i++) v[i]+=b[i]; }
+          free(b_own); }
 
         mt_ref_rope_impl(q, k, n_heads, n_kv_h, head_dim, pos, cfg->rope_theta, cfg->rope_type, cfg->partial_rotary_factor);
         g_t_rope += _now_ms() - _sr0;
@@ -661,7 +670,7 @@ static int mt_w4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int col
 static int mt_w4_wants(const mt_gguf_tensor_info *ti);
 static int mt_w4_mode(void);
 static int mt_rr_ffn_on(void);
-static int mt_dx4r_on(void);
+static int mt_dx4r_on(void) __attribute__((unused));
 static double g_ffn4_rms = 0.0;
 static double g_dx4_rms = 0.0;
 static double g_dx4_e2 = 0.0, g_dx4_s2 = 0.0, g_dx4_min = 1e9, g_dx4_max = 0.0;
@@ -674,18 +683,80 @@ static mt_gguf_file *g_rr_file = NULL;
 static double g_rr_min = 1e9, g_rr_max = 0.0, g_rr_sum = 0.0;
 static int    g_rr_n = 0;
 
+#if defined(__x86_64__) || defined(__i386__)
+typedef struct { mt_gguf_file *f; const uint32_t *idx; int n; } mt_prerepack_job;
+static void *mt_prerepack_worker(void *ud){
+    mt_prerepack_job *j = (mt_prerepack_job*)ud;
+    for(int k = 0; k < j->n; k++){
+        mt_gguf_tensor_info *ti = &j->f->tensors[j->idx[k]];
+        int cols = (int)ti->dims[0], rows = (int)ti->dims[1];
+        const void *W = mt_gguf_tensor_data(j->f, ti);
+        int cp = 0;
+        mt_dx_q4k_cache(W, ti->type, rows, cols, &cp);
+    }
+    return NULL;
+}
+#endif
+
 void mt_forward_prerepack(mt_gguf_file *f){
     if(!f) return;
     g_rr_file = f;
 #if defined(__x86_64__) || defined(__i386__)
-    for(uint64_t i = 0; i < f->tensor_count; i++){
-        mt_gguf_tensor_info *ti = &f->tensors[i];
-        if(!ti->name || ti->n_dims != 2 || !mt_dx_is(ti->type)) continue;
-        int cols = (int)ti->dims[0], rows = (int)ti->dims[1];
-        if(cols <= 0 || rows <= 0) continue;
-        const void *W = mt_gguf_tensor_data(f, ti);
-        int cp = 0;
-        mt_dx_q4k_cache(W, ti->type, rows, cols, &cp);
+    {
+        int nth = 8;
+        { int nc = (int)sysconf(_SC_NPROCESSORS_ONLN); if(nc > 0 && nc < 16) nth = nc; if(nth < 1) nth = 1; }
+        uint64_t nt = f->tensor_count;
+        uint32_t *order = (uint32_t*)malloc((size_t)nt * sizeof(uint32_t) + 4);
+        uint64_t *wbytes = (uint64_t*)malloc((size_t)nt * sizeof(uint64_t) + 8);
+        int ni = 0;
+        if(order && wbytes){
+            for(uint64_t i = 0; i < nt; i++){
+                mt_gguf_tensor_info *ti = &f->tensors[i];
+                if(!ti->name || ti->n_dims != 2 || !mt_dx_is(ti->type)) continue;
+                int cols = (int)ti->dims[0], rows = (int)ti->dims[1];
+                if(cols <= 0 || rows <= 0) continue;
+                order[ni] = (uint32_t)i;
+                wbytes[ni] = (uint64_t)rows * (uint64_t)cols;
+                ni++;
+            }
+            for(int a = 0; a < ni; a++){
+                int mx = a;
+                for(int b = a + 1; b < ni; b++) if(wbytes[b] > wbytes[mx]) mx = b;
+                if(mx != a){
+                    uint32_t ti2 = order[a]; order[a] = order[mx]; order[mx] = ti2;
+                    uint64_t tb = wbytes[a]; wbytes[a] = wbytes[mx]; wbytes[mx] = tb;
+                }
+            }
+        }
+        mt_prerepack_job jobs[16];
+        uint32_t *bucket[16] = {0};
+        int bcnt[16] = {0};
+        int nj = 0;
+        if(ni > 0){
+            if(nth > ni) nth = ni;
+            for(int t = 0; t < nth; t++){
+                bucket[t] = (uint32_t*)malloc((size_t)((ni + nth - 1) / nth) * sizeof(uint32_t));
+                bcnt[t] = 0;
+            }
+            for(int a = 0; a < ni && bucket[0]; a++){
+                int t = a % nth;
+                if(!bucket[t]) continue;
+                bucket[t][bcnt[t]++] = order[a];
+            }
+            for(int t = 0; t < nth; t++){
+                if(!bucket[t] || bcnt[t] == 0) continue;
+                jobs[nj].f = f; jobs[nj].idx = bucket[t]; jobs[nj].n = bcnt[t]; nj++;
+            }
+        }
+        pthread_t th[16];
+        int started[16];
+        for(int t = 0; t < nj; t++){
+            started[t] = (pthread_create(&th[t], NULL, mt_prerepack_worker, &jobs[t]) == 0);
+            if(!started[t]) mt_prerepack_worker(&jobs[t]);
+        }
+        for(int t = 0; t < nj; t++) if(started[t]) pthread_join(th[t], NULL);
+        for(int t = 0; t < nth; t++) if(bucket[t]) free(bucket[t]);
+        free(order); free(wbytes);
     }
 #endif
 #if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
@@ -918,7 +989,8 @@ static int mt_q5r_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int co
         *out_row = row_bytes;
         return 0;
     }
-    if(ti->q5r_cache){ free(ti->q5r_cache); ti->q5r_cache = NULL; ti->q5r_bytes = 0; }
+    if(ti->q5r_cache && !ti->q5r_borrowed){ free(ti->q5r_cache); }
+    ti->q5r_cache = NULL; ti->q5r_bytes = 0; ti->q5r_borrowed = 0;
     const uint8_t *src = mt_gguf_tensor_data(f, ti);
     if(!src) return -1;
     uint8_t *blob = (uint8_t*)malloc(total);
@@ -987,7 +1059,8 @@ static int mt_q5r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
     if(ti->q5r_cache && ti->q5r_bytes == total){
         *out_blob = (const uint8_t*)ti->q5r_cache; *out_group = group; return 0;
     }
-    if(ti->q5r_cache){ free(ti->q5r_cache); ti->q5r_cache = NULL; ti->q5r_bytes = 0; }
+    if(ti->q5r_cache && !ti->q5r_borrowed){ free(ti->q5r_cache); }
+    ti->q5r_cache = NULL; ti->q5r_bytes = 0; ti->q5r_borrowed = 0;
     const uint8_t *src = mt_gguf_tensor_data(f, ti);
     if(!src) return -1;
     uint8_t *blob = (uint8_t*)malloc(total);
@@ -1058,7 +1131,8 @@ static int mt_q5n4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
     if(ti->q5r_cache && ti->q5r_bytes == total){
         *out_blob = (const uint8_t*)ti->q5r_cache; *out_group = group; return 0;
     }
-    if(ti->q5r_cache){ free(ti->q5r_cache); ti->q5r_cache = NULL; ti->q5r_bytes = 0; }
+    if(ti->q5r_cache && !ti->q5r_borrowed){ free(ti->q5r_cache); }
+    ti->q5r_cache = NULL; ti->q5r_bytes = 0; ti->q5r_borrowed = 0;
     const uint8_t *src = mt_gguf_tensor_data(f, ti);
     if(!src) return -1;
     uint8_t *blob = (uint8_t*)malloc(total);
@@ -1177,7 +1251,8 @@ static int mt_ffn4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
     if(ti->q5r_cache && ti->q5r_bytes == total){
         *out_blob = (const uint8_t*)ti->q5r_cache; *out_group = group; return 0;
     }
-    if(ti->q5r_cache){ free(ti->q5r_cache); ti->q5r_cache = NULL; ti->q5r_bytes = 0; }
+    if(ti->q5r_cache && !ti->q5r_borrowed){ free(ti->q5r_cache); }
+    ti->q5r_cache = NULL; ti->q5r_bytes = 0; ti->q5r_borrowed = 0;
     uint8_t *dst = (uint8_t*)malloc(total);
     if(!dst) return -1;
     mt_ffn4_job jb;
@@ -1205,7 +1280,8 @@ static int mt_w4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int col
     if(ti->q5r_cache && ti->q5r_bytes == total){
         *out_blob = (const uint8_t*)ti->q5r_cache; *out_group = group; return 0;
     }
-    if(ti->q5r_cache){ free(ti->q5r_cache); ti->q5r_cache = NULL; ti->q5r_bytes = 0; }
+    if(ti->q5r_cache && !ti->q5r_borrowed){ free(ti->q5r_cache); }
+    ti->q5r_cache = NULL; ti->q5r_bytes = 0; ti->q5r_borrowed = 0;
     uint8_t *dst = (uint8_t*)malloc(total);
     if(!dst) return -1;
     mt_ffn4_job jb;
@@ -1244,6 +1320,15 @@ static int mt_dx4r_attn_on(void){
     return v;
 }
 
+static double mt_dx4r_maxrms(void){
+    static double v = -1.0;
+    if(v < 0.0){
+        const char *e = getenv("MT_DX4R_MAXRMS");
+        v = e ? atof(e) / 100.0 : 0.0;
+    }
+    return v;
+}
+
 static int mt_dx4r_skip(const mt_gguf_tensor_info *ti){
     if(!ti || !ti->name) return 1;
     if(mt_dx4r_attn_on()) return 0;
@@ -1259,9 +1344,7 @@ static int mt_dx4r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int 
 #if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
     (void)f;(void)ti;(void)rows;(void)cols; return -1;
 #else
-    if(!mt_dx4r_on() || !ti || !mt_dx_is(ti->type)) return -1;
-    if(mt_w4_wants(ti)) return -1;
-    if(mt_dx4r_skip(ti)) return -1;
+    if(!ti || !mt_dx_is(ti->type)) return -1;
     if(rows <= 0 || cols <= 0 || (cols % 32) || (rows % 4)) return -1;
     size_t group = (size_t)(cols / 32) * MT_Q4R4_BLK;
     size_t total = (size_t)(rows / 4) * group;
@@ -1269,7 +1352,11 @@ static int mt_dx4r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int 
     if(ti->q5r_cache && ti->q5r_bytes == total){
         *out_blob = (const uint8_t*)ti->q5r_cache; *out_group = group; return 0;
     }
-    if(ti->q5r_cache){ free(ti->q5r_cache); ti->q5r_cache = NULL; ti->q5r_bytes = 0; }
+    if(!mt_dx4r_on()) return -1;
+    if(mt_w4_wants(ti)) return -1;
+    if(mt_dx4r_skip(ti)) return -1;
+    if(ti->q5r_cache && !ti->q5r_borrowed){ free(ti->q5r_cache); }
+    ti->q5r_cache = NULL; ti->q5r_bytes = 0; ti->q5r_borrowed = 0;
     uint8_t *dst = (uint8_t*)malloc(total);
     if(!dst) return -1;
     mt_ffn4_job jb;
@@ -1280,6 +1367,8 @@ static int mt_dx4r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int 
     double e2 = jb.acc[0], s2 = jb.acc[1];
     if(s2 > 0.0){
         double r = sqrt(e2 / s2);
+        double lim = mt_dx4r_maxrms();
+        if(lim > 0.0 && r > lim && strstr(ti->name, "attn")){ free(dst); return -1; }
         g_dx4_e2 += e2; g_dx4_s2 += s2;
         if(r < g_dx4_min) g_dx4_min = r;
         if(r > g_dx4_max) g_dx4_max = r;
@@ -1309,7 +1398,8 @@ static int mt_q4r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
     if(ti->q5r_cache && ti->q5r_bytes == total){
         *out_blob = (const uint8_t*)ti->q5r_cache; *out_group = group; return 0;
     }
-    if(ti->q5r_cache){ free(ti->q5r_cache); ti->q5r_cache = NULL; ti->q5r_bytes = 0; }
+    if(ti->q5r_cache && !ti->q5r_borrowed){ free(ti->q5r_cache); }
+    ti->q5r_cache = NULL; ti->q5r_bytes = 0; ti->q5r_borrowed = 0;
     const uint8_t *src = mt_gguf_tensor_data(f, ti);
     if(!src) return -1;
     uint8_t *blob = (uint8_t*)malloc(total);
@@ -1388,7 +1478,8 @@ int mt_forward_set_q5r_mode(int m){
     if(g_rr_file){
         for(uint64_t i = 0; i < g_rr_file->tensor_count; i++){
             mt_gguf_tensor_info *ti = &g_rr_file->tensors[i];
-            if(ti->q5r_cache){ free(ti->q5r_cache); ti->q5r_cache = NULL; ti->q5r_bytes = 0; }
+            if(ti->q5r_cache && !ti->q5r_borrowed){ free(ti->q5r_cache); }
+    ti->q5r_cache = NULL; ti->q5r_bytes = 0; ti->q5r_borrowed = 0;
         }
     }
     mt_log_emit("[q5r] switched to -Rr %dbit, caches dropped (next token rebuilds)\n",
@@ -1403,7 +1494,8 @@ int mt_forward_set_rrffn(int on){
     if(g_rr_file){
         for(uint64_t i = 0; i < g_rr_file->tensor_count; i++){
             mt_gguf_tensor_info *ti = &g_rr_file->tensors[i];
-            if(ti->q5r_cache){ free(ti->q5r_cache); ti->q5r_cache = NULL; ti->q5r_bytes = 0; }
+            if(ti->q5r_cache && !ti->q5r_borrowed){ free(ti->q5r_cache); }
+    ti->q5r_cache = NULL; ti->q5r_bytes = 0; ti->q5r_borrowed = 0;
         }
     }
     mt_log_emit("[ffn4] switched to -Rrffn %s\n", on ? "4bit" : "5bit");
@@ -2026,14 +2118,23 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
           } }
 
         snprintf(nm,sizeof(nm),"blk.%d.attn_q.bias",l);
-        float *b = deq_tensor(f, mt_gguf_find_tensor(f,nm));
-        if(b){ for(int i=0;i<n_heads*head_dim;i++) q[i]+=b[i]; free(b); }
+        { const float *b = deq_tensor_borrow(f, mt_gguf_find_tensor(f,nm));
+          float *b_own = NULL;
+          if(!b){ b_own = deq_tensor(f, mt_gguf_find_tensor(f,nm)); b = b_own; }
+          if(b){ for(int i=0;i<n_heads*head_dim;i++) q[i]+=b[i]; }
+          free(b_own); }
         snprintf(nm,sizeof(nm),"blk.%d.attn_k.bias",l);
-        b = deq_tensor(f, mt_gguf_find_tensor(f,nm));
-        if(b){ for(int i=0;i<kv_dim;i++) k[i]+=b[i]; free(b); }
+        { const float *b = deq_tensor_borrow(f, mt_gguf_find_tensor(f,nm));
+          float *b_own = NULL;
+          if(!b){ b_own = deq_tensor(f, mt_gguf_find_tensor(f,nm)); b = b_own; }
+          if(b){ for(int i=0;i<kv_dim;i++) k[i]+=b[i]; }
+          free(b_own); }
         snprintf(nm,sizeof(nm),"blk.%d.attn_v.bias",l);
-        b = deq_tensor(f, mt_gguf_find_tensor(f,nm));
-        if(b){ for(int i=0;i<kv_dim;i++) v[i]+=b[i]; free(b); }
+        { const float *b = deq_tensor_borrow(f, mt_gguf_find_tensor(f,nm));
+          float *b_own = NULL;
+          if(!b){ b_own = deq_tensor(f, mt_gguf_find_tensor(f,nm)); b = b_own; }
+          if(b){ for(int i=0;i<kv_dim;i++) v[i]+=b[i]; }
+          free(b_own); }
 
         mt_ref_rope_impl(q, k, n_heads, n_kv_h, head_dim, pos, cfg->rope_theta, cfg->rope_type, cfg->partial_rotary_factor);
 

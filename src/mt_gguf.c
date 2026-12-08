@@ -112,8 +112,8 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
     {
         int t = open(path, O_RDONLY);
         if(t >= 0){
-            uint8_t h[4];
-            if(pread(t, h, 4, 0) == 4 && memcmp(h, "PK\x03\x04", 4) == 0){
+            uint8_t h[8];
+            if(pread(t, h, 8, 0) == 8 && memcmp(h, "MTMD", 4) == 0){
                 close(t);
                 return mt_mtmd_open(path, prefer_mmap);
             }
@@ -256,7 +256,8 @@ void mt_gguf_close(mt_gguf_file *f){
     if(f->tensors){
         for(uint64_t i = 0; i < f->tensor_count; i++){
             if(f->tensors[i].q4_cache){ free(f->tensors[i].q4_cache); f->tensors[i].q4_cache = NULL; }
-            if(f->tensors[i].q5r_cache){ free(f->tensors[i].q5r_cache); f->tensors[i].q5r_cache = NULL; }
+            if(f->tensors[i].q5r_cache && !f->tensors[i].q5r_borrowed){ free(f->tensors[i].q5r_cache); }
+            f->tensors[i].q5r_cache = NULL;
             f->tensors[i].q4_bytes = 0;
         }
     }

@@ -42,6 +42,12 @@ typedef struct {
     int   no_loop;
     int   http_port;
     const char *http_key;
+    int   no_ep;
+    int   ep_yes;
+    int   ep_no;
+    int   web;
+    int   web_port;
+    const char *web_lang;
 } mt_cli_args;
 
 void mt_args_default(mt_cli_args *a);

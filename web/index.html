@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM-SMDX</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>LLM-SMDX</h1>
+    <p id="tagline"></p>
+  </header>
+
+  <main id="log" class="log" aria-live="polite"></main>
+
+  <form id="form" class="bar">
+    <input id="input" type="text" autocomplete="off" autofocus>
+    <button type="submit" id="send"></button>
+  </form>
+
+  <div class="foot">
+    <span class="status-group"><span id="status"></span><span id="modelname" class="modelname"></span></span>
+    <span class="actions">
+      <button type="button" id="stream" class="linkbtn" aria-pressed="false"></button>
+      <button type="button" id="clear" class="linkbtn"></button>
+    </span>
+  </div>
+</div>
+<script>window.MT_LANG = "__MT_LANG__";</script>
+<script src="/app.js"></script>
+</body>
+</html>

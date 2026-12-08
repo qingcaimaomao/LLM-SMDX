@@ -687,6 +687,7 @@ MT_AVX2 static void mt_silu_body(float *x, int n){
     for(; i < n; i++) x[i] = x[i] / (1.0f + expf(-x[i]));
 }
 
+
 int mt_silu_x86(float *x, int n){
     if(!mt_x86_avx2()) return -1;
     mt_silu_body(x, n);

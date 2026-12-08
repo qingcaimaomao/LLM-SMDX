@@ -75,7 +75,90 @@ static void set_scale_min_k4(int j, uint8_t *q, uint8_t d, uint8_t m){
     }
 }
 
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+#define MT_Q4K_AVX2 __attribute__((target("avx2,f16c,fma")))
+static int mt_q4k_has_avx2(void){
+    static int c = -1;
+    if(c < 0) c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") ? 1 : 0;
+    return c;
+}
+MT_Q4K_AVX2 static float q4k_hmin(__m256 v){
+    __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
+    __m128 m = _mm_min_ps(lo, hi);
+    m = _mm_min_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_min_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+MT_Q4K_AVX2 static float q4k_hmax(__m256 v){
+    __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
+    __m128 m = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+MT_Q4K_AVX2 static void q4k_block_avx2(const float *xp, block_q4_K *y){
+    float mins[8], scales[8];
+    uint8_t Ls[256];
+    float max_scale = 0.f, max_min = 0.f;
+    for(int j = 0; j < 8; j++){
+        const float *s = xp + 32*j;
+        __m256 mn = _mm256_loadu_ps(s), mx = mn;
+        for(int l = 8; l < 32; l += 8){
+            __m256 v = _mm256_loadu_ps(s + l);
+            mn = _mm256_min_ps(mn, v); mx = _mm256_max_ps(mx, v);
+        }
+        float mnf = q4k_hmin(mn), mxf = q4k_hmax(mx);
+        float sc = (mxf - mnf) / 15.0f; if(sc < 0) sc = 0;
+        scales[j] = sc; mins[j] = mnf;
+        if(sc   > max_scale) max_scale = sc;
+        if(-mnf > max_min)   max_min = -mnf;
+    }
+    if(max_min < 0) max_min = 0;
+    const float d = max_scale / 63.0f, dmin = max_min / 63.0f;
+    y->d = _cvtss_sh(d, 0); y->dmin = _cvtss_sh(dmin, 0);
+    for(int j = 0; j < 8; j++){
+        const float *s = xp + 32*j;
+        int scl = (int)lrintf(scales[j] / (d ? d : 1e-30f));
+        int mnl = (int)lrintf((-mins[j]) / (dmin ? dmin : 1e-30f));
+        if(scl < 0) scl = 0; if(scl > 63) scl = 63;
+        if(mnl < 0) mnl = 0; if(mnl > 63) mnl = 63;
+        set_scale_min_k4(j, y->scales, (uint8_t)scl, (uint8_t)mnl);
+        float dd = d * (float)scl, mm = dmin * (float)mnl;
+        float inv = dd > 0 ? 1.0f/dd : 0.0f;
+        __m256 vmm = _mm256_set1_ps(mm), vinv = _mm256_set1_ps(inv);
+        __m256 vlo = _mm256_setzero_ps(), vhi = _mm256_set1_ps(15.0f);
+        __m256i r[4];
+        for(int t = 0; t < 4; t++){
+            __m256 v = _mm256_loadu_ps(s + t*8);
+            v = _mm256_mul_ps(_mm256_add_ps(v, vmm), vinv);
+            v = _mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            v = _mm256_max_ps(vlo, _mm256_min_ps(vhi, v));
+            r[t] = _mm256_cvtps_epi32(v);
+        }
+        __m256i p01 = _mm256_packs_epi32(r[0], r[1]);
+        __m256i p23 = _mm256_packs_epi32(r[2], r[3]);
+        __m256i u   = _mm256_packus_epi16(p01, p23);
+        __m256i perm = _mm256_setr_epi32(0,4,1,5,2,6,3,7);
+        __m256i o   = _mm256_permutevar8x32_epi32(u, perm);
+        _mm256_storeu_si256((__m256i*)(Ls + 32*j), o);
+    }
+    for(int j = 0; j < 8; j += 2)
+        for(int l = 0; l < 32; l++)
+            y->qs[32*(j/2) + l] = (uint8_t)(Ls[32*j + l] | (Ls[32*(j+1) + l] << 4));
+}
+static int mt_q4k_row_avx2(const float *x, block_q4_K *y, int64_t k){
+    if(!mt_q4k_has_avx2() || !x || !y || k <= 0 || (k % QK_K) != 0) return -1;
+    for(int64_t i = 0; i < k / QK_K; i++) q4k_block_avx2(x + i*QK_K, y + i);
+    return 0;
+}
+#else
+static int mt_q4k_row_avx2(const float *x, block_q4_K *y, int64_t k){ (void)x;(void)y;(void)k; return -1; }
+#endif
+
 void mt_quantize_row_q4_K_pub(const float *x, block_q4_K *y, int64_t k){
+    if(mt_q4k_row_avx2(x, y, k) == 0) return;
     const int nb = (int)(k / QK_K);
     float mins[8], scales[8];
     uint8_t Ls[256];

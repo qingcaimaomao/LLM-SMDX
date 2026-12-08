@@ -137,7 +137,7 @@ Test conditions:
 Mobile ARM64, 8-core homogeneous A53/A55, P60 processor, no dotprod, no i8mm:
 - 30.7 tok/s peak, -Rr 4bit -Rrffn 4bit
 - 23.7 tok/s with only -Rr 4bit, 4bit record
-- 14.52 tok/s, other runs ranged from 13 to 14
+- 18.7 tok/s, other runs ranged from 16 to 18
 - llama.cpp -t 4: Prompt 23.8 to 26.0 t/s, Gen 12.3 to 12.6 tok/s
 
 - x86_64 cloud host, clang, SMDX / 70.29 tok/s

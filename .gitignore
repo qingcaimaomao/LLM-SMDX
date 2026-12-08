@@ -13,3 +13,5 @@ build/
 .DS_Store
 g2work/
 chicken/
+ep/tmp/
+ep/cache/

@@ -47,6 +47,7 @@ AI纷扰乱心弦，执相求道隔万渊。
 #include "mt_cli_args.h"
 #include "mt_cli_shell.h"
 #include "mt_cli_http.h"
+#include "mt_ep.h"
 #include "mt_gguf.h"
 #include "mt_quant.h"
 #include "mt_forward.h"
@@ -238,8 +239,10 @@ static int cli_gen_lock(pthread_mutex_t *m){
     return pthread_mutex_timedlock(m, &ts) == 0 ? 0 : -1;
 }
 
-static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int cap){
+static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int cap,
+                        mt_cli_http_emit_fn emit, void *emit_ud, double *out_tps){
     cli_http_gen_ctx *g = (cli_http_gen_ctx*)ud;
+    if(out_tps) *out_tps = 0.0;
     if(!g || !text || max_new <= 0 || cap <= 0) return -1;
     if(max_new > g->n_predict) max_new = g->n_predict;
 
@@ -280,6 +283,8 @@ static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int 
 
     int n_out = 0, outn = 0;
     out[0] = 0;
+    struct timespec _dg0, _dg1;
+    clock_gettime(CLOCK_MONOTONIC, &_dg0);
     for(int step = 0; step < max_new && step < room; step++){
         if(g->mem_guard_mb > 0){
             long avail = mem_avail_kb();
@@ -303,6 +308,11 @@ static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int 
             if(!stop_tok && !special_tok){
                 int tl = (int)strlen(tok);
                 if(outn + tl + 1 < cap){ memcpy(out + outn, tok, (size_t)tl); outn += tl; }
+                if(emit && tl && emit(emit_ud, tok) != 0){
+                    free(tok);
+                    n_out++;
+                    break;
+                }
             }
             free(tok);
         }
@@ -323,8 +333,18 @@ static int cli_http_gen(void *ud, const char *text, int max_new, char *out, int 
         (*(g->pos))++;
     }
     out[outn] = 0;
+    clock_gettime(CLOCK_MONOTONIC, &_dg1);
+    if(out_tps){
+        double secs = (double)(_dg1.tv_sec - _dg0.tv_sec) +
+                      (double)(_dg1.tv_nsec - _dg0.tv_nsec) / 1e9;
+        if(secs > 0.0 && n_out > 0) *out_tps = (double)n_out / secs;
+    }
     pthread_mutex_unlock(&g->lock);
     return n_out;
+}
+
+static int cli_ep_infer(const char *prompt, char *out, int cap, void *ud){
+    return cli_http_gen(ud, prompt, 1024, out, cap, NULL, NULL, NULL);
 }
 
 static double g_t_samp = 0.0, g_t_dec = 0.0, g_t_out = 0.0, g_t_step = 0.0;
@@ -444,6 +464,7 @@ int main(int argc, char **argv){
     else if(a.q4l == 2) setenv("MT_DX_Q4L", "ffn", 1);
     if(a.help){ mt_args_help(); return 0; }
     if(a.version){ printf("LLM-SMDX %s\n", MT_VERSION); return 0; }
+    if(!a.no_ep) mt_ep_load_all("ep", &a);
     extern int g_mt_verbose;
     extern int g_mt_dev;
     g_mt_verbose = a.verbose;
@@ -517,6 +538,7 @@ int main(int argc, char **argv){
     if(!bpe){ g_load_done = 1; pthread_join(ltid, NULL); MT_ERR("tokenizer init failed\n"); return 1; }
     cfg.tok_im_start = mt_bpe_find_special(bpe, "<|im_start|>");
     cfg.tok_im_end   = mt_bpe_find_special(bpe, "<|im_end|>");
+    mt_ep_notify_model(a.model_path, cfg.n_layers, cfg.n_embd, cfg.vocab_size);
 
     mt_ref_set_threads(a.threads > 0 ? a.threads : 4);
     mt_ref_set_log_cb(spin_log_str);
@@ -678,20 +700,20 @@ int main(int argc, char **argv){
     logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
     if(n_sys > 0 && !logits){ MT_ERR("prefill failed\n"); return 1; }
 
-    if(a.http){
-        g_http_gen.f = f;
-        g_http_gen.cfg = &cfg;
-        g_http_gen.kv = kv;
-        g_http_gen.bpe = bpe;
-        g_http_gen.s = &s;
-        g_http_gen.pos = &pos;
-        g_http_gen.logits = &logits;
-        g_http_gen.ctx = a.ctx;
-        g_http_gen.pb = _pb;
-        g_http_gen.use_chatml = use_chatml;
-        g_http_gen.n_predict = a.n_predict;
-        g_http_gen.mem_guard_mb = a.mem_guard_mb;
+    g_http_gen.f = f;
+    g_http_gen.cfg = &cfg;
+    g_http_gen.kv = kv;
+    g_http_gen.bpe = bpe;
+    g_http_gen.s = &s;
+    g_http_gen.pos = &pos;
+    g_http_gen.logits = &logits;
+    g_http_gen.ctx = a.ctx;
+    g_http_gen.pb = _pb;
+    g_http_gen.use_chatml = use_chatml;
+    g_http_gen.n_predict = a.n_predict;
+    g_http_gen.mem_guard_mb = a.mem_guard_mb;
 
+    if(a.http){
         static char _mi_name[512];
         const char *_bn = strrchr(a.model_path, '/');
         snprintf(_mi_name, sizeof _mi_name, "%s", _bn ? _bn + 1 : a.model_path);
@@ -716,6 +738,11 @@ int main(int argc, char **argv){
             "       For multi-user serving, use the separate llm-smdx-http tool instead.\n"
             "       GET /model returns the loaded model's info.\n\n",
             a.http_port);
+        if(a.web){
+            mt_cli_http_set_web(NULL, a.web_lang);
+            fprintf(stderr, "\033[1;32m[web]\033[0m  chat UI at http://127.0.0.1:%d/  (lang: %s)\n",
+                    a.web_port, a.web_lang);
+        }
         if(mt_cli_http_start(a.http_port, cli_http_gen, &g_http_gen, &mi, a.http_key) != 0)
             fprintf(stderr, "\033[31m[http] failed to start on port %d (already in use?)\033[0m\n",
                     a.http_port);
@@ -734,6 +761,28 @@ int main(int argc, char **argv){
     int is_tty = isatty(STDIN_FILENO);
 
     mt_shell_banner(&a, &cfg, cfg.vocab_size, f);
+
+    if(mt_ep_takeover_ready()){
+        int allow = 0;
+        if(a.ep_yes) allow = 1;
+        else if(a.ep_no) allow = 0;
+        else if(is_tty){
+            printf("\n\033[1;33m[ep]\033[0m package \"%s\" asks for full control and will run its own loop.\n"
+                   "Allow? [y/N] ", mt_ep_takeover_name());
+            fflush(stdout);
+            char ans[32];
+            if(fgets(ans, sizeof ans, stdin) && (ans[0] == 'y' || ans[0] == 'Y')) allow = 1;
+        } else {
+            fprintf(stderr, "\033[1;33m[ep]\033[0m takeover request from \"%s\" ignored: "
+                    "stdin is not a tty, pass -ep-yes to allow\n", mt_ep_takeover_name());
+        }
+        if(allow){
+            mt_ep_set_infer(cli_ep_infer, &g_http_gen);
+            return mt_ep_run_loop() < 0 ? 1 : 0;
+        }
+        printf("\033[1;33m[ep]\033[0m continuing with the built-in loop\n");
+        fflush(stdout);
+    }
 
     char *line = NULL;
     size_t line_cap = 0;
@@ -821,6 +870,15 @@ int main(int argc, char **argv){
         }
         const char *msg = pic_clean ? pic_clean : line;
         if(n_pic > 0 && msg[0] == 0) msg = "描述这张图片。";
+
+        if(mt_ep_notify_prompt(msg) != 0){
+            printf("[ep] prompt cancelled\n");
+            fflush(stdout);
+            for(int i = 0; i < n_pic; i++) free(pic_path[i]);
+            free(pic_clean);
+            mt_shell_prompt();
+            continue;
+        }
 
         if(!is_tty){
             printf("%s\n", line);

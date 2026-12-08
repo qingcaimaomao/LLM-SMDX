@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <pthread.h>
+#include <unistd.h>
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
@@ -160,6 +162,28 @@ int mt_dx_quantize_row(const float *x, int cols, int a, int b, uint8_t *out){
     return 0;
 }
 
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+#define MT_DX_DEQAVX2 __attribute__((target("avx2,fma")))
+static int mt_dx_has_avx2(void){
+    static int c = -1;
+    if(c < 0) c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") ? 1 : 0;
+    return c;
+}
+MT_DX_DEQAVX2 static void dx_deq16_avx2(const int *q, float s, float b, float *dst){
+    __m256 vs = _mm256_set1_ps(s), vb = _mm256_set1_ps(b);
+    __m256i v0 = _mm256_loadu_si256((const __m256i*)(q));
+    __m256i v1 = _mm256_loadu_si256((const __m256i*)(q + 8));
+    _mm256_storeu_ps(dst,     _mm256_fmadd_ps(_mm256_cvtepi32_ps(v0), vs, vb));
+    _mm256_storeu_ps(dst + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(v1), vs, vb));
+}
+#define MT_DX_DEQ16(q,s,b,d) dx_deq16_avx2((q),(s),(b),(d))
+#else
+#define MT_DX_DEQ16(q,s,b,d) do{ \
+    for(int _j=0;_j<16;_j++) (d)[_j] = (b) + (float)(q)[_j] * (s); }while(0)
+#endif
+
 void mt_dx_dequant_row(uint32_t type, const void *src, float *dst, int64_t n){
     int a, b;
     if(mt_dx_bits(type, &a, &b) != 0) return;
@@ -185,17 +209,19 @@ void mt_dx_dequant_row(uint32_t type, const void *src, float *dst, int64_t n){
             float sA = (float)cA * d, sB = (float)cB * d;
             float bA = -(float)mA * dm, bB = -(float)mB * dm;
             float *d0 = dst + blk * MT_DX_BLK + (size_t)s8 * 32;
-            for(int j = 0; j < 16; j++){
-                int qv = h ? qb[j] : qa[j];
-                float sv = h ? sB : sA;
-                float bv = h ? bB : bA;
-                d0[j] = bv + (float)qv * sv;
-            }
-            for(int j = 0; j < 16; j++){
-                int qv = h ? qa[j] : qb[j];
-                float sv = h ? sA : sB;
-                float bv = h ? bA : bB;
-                d0[16 + j] = bv + (float)qv * sv;
+            const int *q1 = h ? qb : qa;
+            const int *q2 = h ? qa : qb;
+            float s1 = h ? sB : sA, b1 = h ? bB : bA;
+            float s2 = h ? sA : sB, b2 = h ? bA : bB;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+            if(mt_dx_has_avx2()){
+                dx_deq16_avx2(q1, s1, b1, d0);
+                dx_deq16_avx2(q2, s2, b2, d0 + 16);
+            } else
+#endif
+            {
+                MT_DX_DEQ16(q1, s1, b1, d0);
+                MT_DX_DEQ16(q2, s2, b2, d0 + 16);
             }
         }
     }
@@ -212,6 +238,7 @@ typedef struct {
 #define MT_DX_Q4C_MAX 512
 static mt_dx_q4c g_dx_q4c[MT_DX_Q4C_MAX];
 static int g_dx_q4c_n = 0;
+static pthread_mutex_t g_dx_q4c_lock = PTHREAD_MUTEX_INITIALIZER;
 
 
 static void mt_quant_block_q4kl(const float *x, int valid, block_q4kl *b){
@@ -268,6 +295,41 @@ size_t mt_dx_q4k_stride(const void *W){
     return 0;
 }
 
+typedef struct {
+    const uint8_t *W; uint32_t type;
+    int rows, cols, cp, nb, lite;
+    size_t rs, qs, stride;
+    uint8_t *out;
+    int r0, r1;
+} mtq4_rowjob;
+
+static void *mtq4_rowworker(void *ud){
+    mtq4_rowjob *j = (mtq4_rowjob*)ud;
+    uint8_t *qrow = (uint8_t*)malloc(j->qs);
+    float *tmp = (float*)malloc((size_t)j->cp * sizeof(float));
+    if(!qrow || !tmp){ free(qrow); free(tmp); return NULL; }
+    for(int r = j->r0; r < j->r1; r++){
+        mt_dx_dequant_row(j->type, j->W + (size_t)r * j->rs, tmp, j->cols);
+        if(j->cp > j->cols) memset(tmp + j->cols, 0, (size_t)(j->cp - j->cols) * sizeof(float));
+        if(j->lite){
+            for(int blk = 0; blk < j->nb; blk++){
+                int valid = j->cols - blk * QK_K;
+                if(valid > QK_K) valid = QK_K;
+                if(valid < 0) valid = 0;
+                mt_quant_block_q4kl(tmp + (size_t)blk * QK_K, valid, (block_q4kl*)qrow + blk);
+            }
+        } else {
+            mt_quantize_row_q4_K_pub(tmp, (block_q4_K*)qrow, j->cp);
+        }
+        memcpy(j->out + (size_t)r * j->stride, qrow, j->qs);
+    }
+    free(qrow); free(tmp);
+    return NULL;
+}
+
+static int g_inner_par = 1;
+void mt_dx_inner_parallel(int on){ g_inner_par = on; }
+
 const void *mt_dx_q4k_cache(const void *W, uint32_t type, int rows, int cols, int *padded_cols){
     if(!W || rows <= 0 || cols <= 0) return NULL;
     int cp = ((cols + QK_K - 1) / QK_K) * QK_K;
@@ -278,45 +340,81 @@ const void *mt_dx_q4k_cache(const void *W, uint32_t type, int rows, int cols, in
       if(e && (atoi(e) == 1 || (!strcmp(e, "ffn") && rows >= 4000 && rows < 10000))) lite = 1; }
 #endif
     size_t stride = lite ? (size_t)nb * sizeof(block_q4kl) : (size_t)nb * sizeof(block_q4_K);
+    pthread_mutex_lock(&g_dx_q4c_lock);
     for(int i = 0; i < g_dx_q4c_n; i++)
         if(g_dx_q4c[i].W == W && g_dx_q4c[i].rows == rows && g_dx_q4c[i].cols == cols){
+            void *q4 = g_dx_q4c[i].q4;
+            pthread_mutex_unlock(&g_dx_q4c_lock);
             if(padded_cols) *padded_cols = cp;
-            return g_dx_q4c[i].q4;
+            return q4;
         }
-    if(g_dx_q4c_n >= MT_DX_Q4C_MAX) return NULL;
+    if(g_dx_q4c_n >= MT_DX_Q4C_MAX){ pthread_mutex_unlock(&g_dx_q4c_lock); return NULL; }
+    int slot = g_dx_q4c_n++;
+    pthread_mutex_unlock(&g_dx_q4c_lock);
     int a, b;
     if(mt_dx_bits(type, &a, &b) != 0) return NULL;
     size_t rs = mt_dx_row_bytes(a, b, cols);
     size_t qs = (size_t)nb * (lite ? sizeof(block_q4kl) : sizeof(block_q4_K));
     uint8_t *out = (uint8_t *)malloc((size_t)rows * stride + 64);
-    uint8_t *qrow = (uint8_t *)malloc(qs);
-    float *tmp = (float *)malloc((size_t)cp * sizeof(float));
-    if(!out || !qrow || !tmp){ free(out); free(qrow); free(tmp); return NULL; }
-    for(int r = 0; r < rows; r++){
-        mt_dx_dequant_row(type, (const uint8_t *)W + (size_t)r * rs, tmp, cols);
-        if(cp > cols) memset(tmp + cols, 0, (size_t)(cp - cols) * sizeof(float));
-        if(lite){
-            for(int blk = 0; blk < nb; blk++){
-                int valid = cols - blk * QK_K; if(valid > QK_K) valid = QK_K; if(valid < 0) valid = 0;
-                mt_quant_block_q4kl(tmp + (size_t)blk * QK_K, valid,
-                                    (block_q4kl *)qrow + blk);
-            }
-        } else {
-            mt_quantize_row_q4_K_pub(tmp, (block_q4_K *)qrow, cp);
-        }
-        uint8_t *dst = out + (size_t)r * stride;
-        memcpy(dst, qrow, qs);
+    if(!out) return NULL;
+
+    int nth = 1;
+    if(g_inner_par && rows >= 2048){
+        int nc = (int)sysconf(_SC_NPROCESSORS_ONLN);
+        nth = (nc > 1) ? (nc > 8 ? 8 : nc) : 1;
+        if(nth > rows) nth = rows;
     }
-    free(qrow); free(tmp);
-    g_dx_q4c[g_dx_q4c_n].W = W;
-    g_dx_q4c[g_dx_q4c_n].rows = rows;
-    g_dx_q4c[g_dx_q4c_n].cols = cols;
-    g_dx_q4c[g_dx_q4c_n].q4 = out;
-    g_dx_q4c[g_dx_q4c_n].stride = stride;
-    g_dx_q4c[g_dx_q4c_n].lite = lite;
-    g_dx_q4c_n++;
+    if(nth > 1){
+        pthread_t th[8];
+        mtq4_rowjob jobs[8];
+        int per = (rows + nth - 1) / nth;
+        int nj = 0, started[8] = {0};
+        for(int t = 0; t < nth; t++){
+            int r0 = t * per, r1 = r0 + per;
+            if(r1 > rows) r1 = rows;
+            if(r0 >= r1) continue;
+            mtq4_rowjob *j = &jobs[nj];
+            j->W = (const uint8_t*)W; j->type = type; j->rows = rows; j->cols = cols;
+            j->cp = cp; j->nb = nb; j->lite = lite; j->rs = rs; j->qs = qs;
+            j->stride = stride; j->out = out; j->r0 = r0; j->r1 = r1;
+            started[nj] = (pthread_create(&th[nj], NULL, mtq4_rowworker, j) == 0);
+            if(!started[nj]) mtq4_rowworker(j);
+            nj++;
+            if(nj >= 8) break;
+        }
+        for(int t = 0; t < nj; t++) if(started[t]) pthread_join(th[t], NULL);
+    } else {
+        mtq4_rowjob j;
+        j.W = (const uint8_t*)W; j.type = type; j.rows = rows; j.cols = cols;
+        j.cp = cp; j.nb = nb; j.lite = lite; j.rs = rs; j.qs = qs;
+        j.stride = stride; j.out = out; j.r0 = 0; j.r1 = rows;
+        mtq4_rowworker(&j);
+    }
+    g_dx_q4c[slot].W = W;
+    g_dx_q4c[slot].rows = rows;
+    g_dx_q4c[slot].cols = cols;
+    g_dx_q4c[slot].q4 = out;
+    g_dx_q4c[slot].stride = stride;
+    g_dx_q4c[slot].lite = lite;
     if(padded_cols) *padded_cols = cp;
     return out;
+}
+
+int mt_dx_q4c_register(const void *W, int rows, int cols, void *q4,
+                       size_t stride, int lite){
+    if(!W || !q4 || rows <= 0 || cols <= 0) return -1;
+    pthread_mutex_lock(&g_dx_q4c_lock);
+    for(int i = 0; i < g_dx_q4c_n; i++)
+        if(g_dx_q4c[i].W == W && g_dx_q4c[i].rows == rows && g_dx_q4c[i].cols == cols){
+            pthread_mutex_unlock(&g_dx_q4c_lock);
+            return 0;
+        }
+    if(g_dx_q4c_n >= MT_DX_Q4C_MAX){ pthread_mutex_unlock(&g_dx_q4c_lock); return -1; }
+    int slot = g_dx_q4c_n++;
+    pthread_mutex_unlock(&g_dx_q4c_lock);
+    g_dx_q4c[slot].W = W; g_dx_q4c[slot].rows = rows; g_dx_q4c[slot].cols = cols;
+    g_dx_q4c[slot].q4 = q4; g_dx_q4c[slot].stride = stride; g_dx_q4c[slot].lite = lite;
+    return 0;
 }
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -656,6 +754,82 @@ static void dx_dot2_neon(uint32_t type, const uint8_t *r0, const uint8_t *r1,
     }
     *o0 = acc0; *o1 = acc1;
 }
+
+#define DX4_ROW(IDX, PTR) do { \
+    const uint8_t *_sp = (PTR) + 4 + (size_t)s8 * sub; \
+    int _h = _sp[0]; \
+    int _cA = _sp[1] >> 4, _mA = _sp[1] & 15; \
+    int _cB = _sp[2 + 2 * A] >> 4, _mB = _sp[2 + 2 * A] & 15; \
+    int _cf = _h ? _cB : _cA, _cs = _h ? _cA : _cB; \
+    int _mf = _h ? _mB : _mA, _ms = _h ? _mA : _mB; \
+    uint8x16_t _qa = dx_get_u8(_sp + 2, A); \
+    uint8x16_t _qb = dx_get_u8(_sp + 3 + 2 * A, B); \
+    uint8x16_t _ql = _h ? _qb : _qa, _qh = _h ? _qa : _qb; \
+    al##IDX = vmlaq_n_s32(al##IDX, dx_dot16_q16(_ql, a_lo0, a_lo1), _cf); \
+    ah##IDX = vmlaq_n_s32(ah##IDX, dx_dot16_q16(_qh, a_hi0, a_hi1), _cs); \
+    bias##IDX += _mf * bs[s8 * 2] + _ms * bs[s8 * 2 + 1]; \
+} while(0)
+
+static void dx_dot4_neon(uint32_t type, const uint8_t *r0, const uint8_t *r1,
+                         const uint8_t *r2, const uint8_t *r3,
+                         const block_q8_K *a, int nb, float *o){
+    int A, B;
+    if(mt_dx_bits(type, &A, &B) != 0){ o[0] = o[1] = o[2] = o[3] = 0.f; return; }
+    int sub = 3 + 2 * A + 2 * B;
+    int bsz = 4 + DX_NS * sub;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+
+    for(int blk = 0; blk < nb; blk++){
+        const uint8_t *p0 = r0 + (size_t)blk * (size_t)bsz;
+        const uint8_t *p1 = r1 + (size_t)blk * (size_t)bsz;
+        const uint8_t *p2 = r2 + (size_t)blk * (size_t)bsz;
+        const uint8_t *p3 = r3 + (size_t)blk * (size_t)bsz;
+        if(blk + 8 < nb){
+            __builtin_prefetch(p0 + (size_t)8 * bsz, 0, 3);
+            __builtin_prefetch(p1 + (size_t)8 * bsz, 0, 3);
+            __builtin_prefetch(p2 + (size_t)8 * bsz, 0, 3);
+            __builtin_prefetch(p3 + (size_t)8 * bsz, 0, 3);
+        }
+        uint16_t hd, hm;
+        memcpy(&hd, p0, 2); memcpy(&hm, p0 + 2, 2);
+        float d0 = fp16_to_fp32(hd), dm0 = fp16_to_fp32(hm);
+        memcpy(&hd, p1, 2); memcpy(&hm, p1 + 2, 2);
+        float d1 = fp16_to_fp32(hd), dm1 = fp16_to_fp32(hm);
+        memcpy(&hd, p2, 2); memcpy(&hm, p2 + 2, 2);
+        float d2 = fp16_to_fp32(hd), dm2 = fp16_to_fp32(hm);
+        memcpy(&hd, p3, 2); memcpy(&hm, p3 + 2, 2);
+        float d3 = fp16_to_fp32(hd), dm3 = fp16_to_fp32(hm);
+
+        const block_q8_K *ab = a + (size_t)(blk * MT_DX_BLK) / 256;
+        int aoff = (blk * MT_DX_BLK) % 256;
+        const int16_t *bs = ab->bsums + aoff / 16;
+        const int8_t *av = ab->qs + aoff;
+
+        int32x4_t al0 = vdupq_n_s32(0), ah0 = vdupq_n_s32(0);
+        int32x4_t al1 = vdupq_n_s32(0), ah1 = vdupq_n_s32(0);
+        int32x4_t al2 = vdupq_n_s32(0), ah2 = vdupq_n_s32(0);
+        int32x4_t al3 = vdupq_n_s32(0), ah3 = vdupq_n_s32(0);
+        int bias0 = 0, bias1 = 0, bias2 = 0, bias3 = 0;
+
+        for(int s8 = 0; s8 < DX_NS; s8++){
+            const int8_t *a0 = av + s8 * 32;
+            int16x8_t a_lo0 = vmovl_s8(vld1_s8(a0));
+            int16x8_t a_lo1 = vmovl_s8(vld1_s8(a0 + 8));
+            int16x8_t a_hi0 = vmovl_s8(vld1_s8(a0 + 16));
+            int16x8_t a_hi1 = vmovl_s8(vld1_s8(a0 + 24));
+            DX4_ROW(0, p0);
+            DX4_ROW(1, p1);
+            DX4_ROW(2, p2);
+            DX4_ROW(3, p3);
+        }
+        acc0 += ((float)vaddvq_s32(vaddq_s32(al0, ah0)) * d0 - (float)bias0 * dm0) * ab->d;
+        acc1 += ((float)vaddvq_s32(vaddq_s32(al1, ah1)) * d1 - (float)bias1 * dm1) * ab->d;
+        acc2 += ((float)vaddvq_s32(vaddq_s32(al2, ah2)) * d2 - (float)bias2 * dm2) * ab->d;
+        acc3 += ((float)vaddvq_s32(vaddq_s32(al3, ah3)) * d3 - (float)bias3 * dm3) * ab->d;
+    }
+    o[0] = acc0; o[1] = acc1; o[2] = acc2; o[3] = acc3;
+}
+#undef DX4_ROW
 #else
 #define MT_DX_NEON 0
 #endif
@@ -683,6 +857,28 @@ int mt_dx_dot2(uint32_t type, const uint8_t *r0, const uint8_t *r1,
 #endif
     *o0 = mt_dx_dot(type, r0, a, nb);
     *o1 = mt_dx_dot(type, r1, a, nb);
+    return 0;
+}
+
+int mt_dx_dot4(uint32_t type, const uint8_t *r0, const uint8_t *r1,
+               const uint8_t *r2, const uint8_t *r3,
+               const block_q8_K *a, int nb, float *o){
+    int A, B;
+    if(mt_dx_bits(type, &A, &B) != 0){ o[0] = o[1] = o[2] = o[3] = 0.f; return 0; }
+#if MT_DX_NEON
+    if(A <= 8 && B <= 8){
+        static int scalar4 = -1;
+        if(scalar4 < 0){ const char *e = getenv("MT_DX_SCALAR"); scalar4 = (e && e[0] == '1') ? 1 : 0; }
+        if(!scalar4){
+            dx_dot4_neon(type, r0, r1, r2, r3, a, nb, o);
+            return 0;
+        }
+    }
+#endif
+    o[0] = mt_dx_dot(type, r0, a, nb);
+    o[1] = mt_dx_dot(type, r1, a, nb);
+    o[2] = mt_dx_dot(type, r2, a, nb);
+    o[3] = mt_dx_dot(type, r3, a, nb);
     return 0;
 }
 

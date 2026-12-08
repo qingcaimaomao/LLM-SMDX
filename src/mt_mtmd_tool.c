@@ -3,10 +3,10 @@
 #include <string.h>
 
 #include "mt_mtmd.h"
-#include "mt_zip.h"
 #include "mt_gguf.h"
 #include "mt_quant.h"
 #include "mt_dx.h"
+
 
 static const char *type_name(uint32_t t){
     if(mt_dx_is(t)){
@@ -51,17 +51,14 @@ static const char *type_name(uint32_t t){
 static void usage(const char *a0){
     printf("\n\033[1;36mllm-smdx-mtmd\033[0m  \033[2m-\033[0m  GGUF <-> .mtmd container\n"
            "\n\033[1;35mUSAGE\033[0m\n"
-           "  \033[32m%s convert <in.gguf> <out.mtmd> [-dx dx4_2]\033[0m   pack\n"
-           "  \033[32m%s info    <file.mtmd>\033[0m        show config\n"
-           "  \033[32m%s list    <file.mtmd>\033[0m        list members\n"
+           "  \033[32m%s convert <in.gguf> <out.mtmd> [-dx dx4_2] [-q4c]\033[0m  pack\n"
+           "  \033[32m%s info    <file>\033[0m                show config\n"
+           "  \033[32m%s list    <file>\033[0m                list tensors\n"
            "\n\033[1;35mFORMAT\033[0m\n"
-           "  .mtmd = standard ZIP (stored, no compression)\n"
-           "    mtmd.json      manifest\n"
-           "    config.json    human readable hyper-parameters\n"
-           "    model.mtml     weights (MTML v1: dir + blocks)\n"
-           "    visuals.mtmv   multimodal (MTMV v1; empty for text-only)\n"
-           "    vocab.mtmk     tokenizer (MTMK v1: tokens + merges)\n"
-           "    meta.mtb       GGUF metadata mirror\n"
+           "  .mtmd = standalone contiguous binary, own metadata, no GGUF header.\n"
+           "    header 192B -> kv / dir / data / vocab / visuals / q4c sections\n"
+           "    tensors keep ggml block layout (k-quant), DX mixed precision optional\n"
+           "    -q4c embeds precomputed Q4_K caches: ~2x size, faster load, slower gen\n"
            "\n", a0, a0, a0);
 }
 
@@ -78,140 +75,76 @@ static int cmd_convert(const char *in, const char *out, int dxa, int dxb){
     return mt_mtmd_pack(in, out, dxa, dxb, 1) == 0 ? 0 : 1;
 }
 
-static int cmd_info_gguf(const char *path){
+static void print_tensor(const mt_gguf_tensor_info *t, long *total){
+    char shape[48];
+    uint32_t nd = t->n_dims;
+    if(nd == 1) snprintf(shape, sizeof shape, "%llu", (unsigned long long)t->dims[0]);
+    else if(nd == 2) snprintf(shape, sizeof shape, "%llu x %llu",
+                              (unsigned long long)t->dims[0], (unsigned long long)t->dims[1]);
+    else snprintf(shape, sizeof shape, "%llu x %llu x %llu",
+                  (unsigned long long)t->dims[0], (unsigned long long)t->dims[1],
+                  (unsigned long long)t->dims[2]);
+    uint32_t ne[4] = {1,1,1,1};
+    for(uint32_t d = 0; d < nd && d < 4; d++) ne[d] = (uint32_t)t->dims[d];
+    long nb = mt_mtml_nbytes(t->type, nd, ne);
+    printf("  %-40s %-9s %-22s %lld\n", t->name, type_name(t->type), shape,
+           nb > 0 ? (long long)nb : -1LL);
+    if(nb > 0 && total) *total += nb;
+}
+
+static int cmd_info(const char *path){
     mt_gguf_file *f = mt_gguf_open(path, 0);
     if(!f){ fprintf(stderr, "cannot open %s\n", path); return 1; }
-    printf("\033[1;36m[gguf]\033[0m %s  (%llu tensors)\n\n", path, (unsigned long long)f->tensor_count);
-    printf("\033[1;35march\033[0m ");
-    mt_gguf_kv *kv = mt_gguf_find_kv(f, "general.architecture");
-    printf("%s\n", (kv && kv->value) ? (const char*)kv->value : "?");
-    printf("\n\033[1;35m%-40s %-9s %s\033[0m\n", "TENSOR", "TYPE", "NE");
+    int is_mtmd = mt_mtmd_is_file(path);
+
+    printf("\033[1;36m[%s]\033[0m %s  (%llu tensors, size %.1f MB)\n\n",
+           is_mtmd ? "mtmd" : "gguf", path,
+           (unsigned long long)f->tensor_count, (double)f->file_size / 1048576.0);
+
+    static const char *keys[] = {
+        "general.architecture", "general.name",
+        "tokenizer.ggml.model", "tokenizer.ggml.tokens",
+        "tokenizer.ggml.merges", NULL
+    };
+    for(int k = 0; keys[k]; k++){
+        mt_gguf_kv *kv = mt_gguf_find_kv(f, keys[k]);
+        if(!kv) continue;
+        if(kv->type == MT_GGUF_TYPE_STRING){
+            printf("  \033[1;35m%-28s\033[0m %s\n", keys[k], (const char*)kv->value);
+        } else if(kv->type == MT_GGUF_TYPE_ARRAY){
+            mt_gguf_array *a = (mt_gguf_array*)kv->value;
+            printf("  \033[1;35m%-28s\033[0m %llu items\n", keys[k],
+                   (unsigned long long)(a ? a->count : 0));
+        } else if(kv->type == MT_GGUF_TYPE_UINT32){
+            printf("  \033[1;35m%-28s\033[0m %u\n", keys[k], *(uint32_t*)kv->value);
+        }
+    }
+
+    printf("\n\033[1;35mWEIGHTS\033[0m\n");
+    printf("  \033[2m%-40s %-9s %-22s %s\033[0m\n", "TENSOR", "TYPE", "NE", "BYTES");
+    long total = 0;
     int nbias = 0;
-    for(uint64_t i=0;i<f->tensor_count;i++){
-        mt_gguf_tensor_info *t = &f->tensors[i];
-        printf("  %-40s %-9s [", t->name, type_name(t->type));
-        for(uint32_t d=0; d<t->n_dims && d<4u; d++)
-            printf("%llu%s", (unsigned long long)t->dims[d], d+1<t->n_dims?",":"");
-        printf("]\n");
-        if(strstr(t->name, ".bias")) nbias++;
+    for(uint64_t i = 0; i < f->tensor_count; i++){
+        print_tensor(&f->tensors[i], &total);
+        if(strstr(f->tensors[i].name, ".bias")) nbias++;
     }
     printf("\n  bias tensors: %d\n", nbias);
+    printf("  total \033[1;33m%.1f MB\033[0m\n", (double)total / 1048576.0);
+    mt_gguf_close(f);
     return 0;
 }
 
 static int cmd_list(const char *path){
-    mt_zip *z = mt_zip_open(path);
-    if(!z){ fprintf(stderr, "not a zip / .mtmd: %s\n", path); return 1; }
-    printf("\033[1;35mmembers of\033[0m %s\n", path);
-    for(int i = 0; i < z->n; i++){
-        const mt_zip_entry *e = &z->entries[i];
-        printf("  \033[1;33m%-14s\033[0m %8llu B  (method %u)\n", e->name,
-               (unsigned long long)e->usize, e->method);
-    }
-    mt_zip_close(z);
-    return 0;
-}
-
- 
-static int cmd_info_gguf(const char *path);
-static int cmd_info_mtmd(const char *path);
-
-static int cmd_info(const char *path){
-    FILE *fp = fopen(path, "rb");
-    if(fp){
-        unsigned char m[4] = {0};
-        if(fread(m, 1, 4, fp) == 4){
-            fclose(fp);
-            if(memcmp(m, "GGUF", 4) == 0) return cmd_info_gguf(path);
-        } else fclose(fp);
-    }
-    return cmd_info_mtmd(path);
-}
-
-static int cmd_info_mtmd(const char *path){
-    mt_zip *z = mt_zip_open(path);
-    if(!z){ fprintf(stderr, "not a .mtmd: %s\n", path); return 1; }
-
-    const mt_zip_entry *m = mt_zip_find(z, "mtmd.json");
-    if(m){
-        size_t L = 0;
-        uint8_t *b = mt_zip_read(z, m, &L);
-         
-
-        if(b){ printf("%.*s\n", (int)L, (char*)b); free(b); }
-    }
-
-    const mt_zip_entry *ml = mt_zip_find(z, "model.mtml");
-    if(!ml){ mt_zip_close(z); return 1; }
-
-     
-    uint8_t hdr[64];
-    FILE *fp = fopen(path, "rb");
-    if(!fp){ mt_zip_close(z); return 1; }
-    fseek(fp, (long)ml->data_off, SEEK_SET);
-    if(fread(hdr, 1, 64, fp) != 64){ fclose(fp); mt_zip_close(z); return 1; }
-    if(memcmp(hdr, "MTML", 4) != 0){
-        printf("model.mtml magic mismatch\n");
-        fclose(fp); mt_zip_close(z); return 1;
-    }
-    uint32_t n = *(uint32_t*)(hdr + 8);
-    uint64_t doff = *(uint64_t*)(hdr + 24);
-
-     
-    const mt_zip_entry *mv = mt_zip_find(z, "visuals.mtmv");
-    if(mv){
-        size_t L = 0;
-        uint8_t *b = mt_zip_read(z, mv, &L);
-        if(b && L >= 16 && memcmp(b, "MTMV", 4) == 0){
-            uint32_t nmod = *(uint32_t*)(b + 8);
-            printf("\n\033[1;35mvisuals\033[0m  n_mod=%u%s\n", nmod, nmod ? "" : " \033[2m(text-only)\033[0m");
-            size_t off = 16;
-            for(uint32_t k = 0; k < nmod && off + 36 <= L; k++){
-                char mn[33]; memcpy(mn, b + off, 32); mn[32] = 0;
-                uint32_t tn = *(uint32_t*)(b + off + 32);
-                printf("  \033[1;33m%s\033[0m  %u tensors: ", mn, tn);
-                for(uint32_t t = 0; t < tn && off + 36 + 4*(t+1) <= L; t++)
-                    printf("%u ", *(uint32_t*)(b + off + 36 + 4*t));
-                printf("\n");
-                off += 36 + (size_t)tn * 4;
-            }
-        }
-        free(b);
-    }
-
-    printf("\n\033[1;35mweights\033[0m  %u tensors, data at +%llu\n",
-           n, (unsigned long long)doff);
-    printf("  \033[2m%-28s %-8s %-22s %s\033[0m\n", "name", "type", "shape", "bytes");
-     
-    int nl_len = 64, f_type_o = 64, f_ndim_o = 68, f_ne_o = 72, f_off_o = 88;
-    uint8_t probe[64 + 6*MTML_DIR_ENTRY];
-    fseek(fp, (long)ml->data_off, SEEK_SET);
-    size_t pr = fread(probe, 1, sizeof probe, fp);
-    int ent_sz = mt_mtml_layout(probe, n, &nl_len, &f_type_o, &f_ndim_o, &f_ne_o, &f_off_o);
-    int f_nb_o = ent_sz - 8;
-    (void)pr;
+    mt_gguf_file *f = mt_gguf_open(path, 0);
+    if(!f){ fprintf(stderr, "cannot open %s\n", path); return 1; }
+    int is_mtmd = mt_mtmd_is_file(path);
+    printf("\033[1;35m%s\033[0m  (%s, %llu tensors)\n", path,
+           is_mtmd ? "mtmd" : "gguf", (unsigned long long)f->tensor_count);
     long total = 0;
-    for(uint32_t i = 0; i < n; i++){
-        uint8_t e[128];
-        fseek(fp, (long)(ml->data_off + 64 + (uint64_t)i * ent_sz), SEEK_SET);
-        if(fread(e, 1, ent_sz, fp) != (size_t)ent_sz) break;
-        char nm[65]; memcpy(nm, e, nl_len); nm[nl_len] = 0;
-        uint32_t ty = *(uint32_t*)(e + f_type_o);
-        uint32_t nd = *(uint32_t*)(e + f_ndim_o);
-        uint32_t ne[4];
-        for(int d = 0; d < 4; d++) ne[d] = *(uint32_t*)(e + f_ne_o + d*4);
-        uint64_t nb = *(uint64_t*)(e + f_nb_o);
-        char shape[32];
-        if(nd == 1) snprintf(shape, sizeof shape, "%u", ne[0]);
-        else if(nd == 2) snprintf(shape, sizeof shape, "%u x %u", ne[0], ne[1]);
-        else snprintf(shape, sizeof shape, "%u x %u x %u", ne[0], ne[1], ne[2]);
-        printf("  %-28s %-8s %-22s %llu\n", nm, type_name(ty), shape,
-               (unsigned long long)nb);
-        total += (long)nb;
-    }
+    for(uint64_t i = 0; i < f->tensor_count; i++)
+        print_tensor(&f->tensors[i], &total);
     printf("\n  total \033[1;33m%.1f MB\033[0m\n", (double)total / 1048576.0);
-    fclose(fp);
-    mt_zip_close(z);
+    mt_gguf_close(f);
     return 0;
 }
 
@@ -230,12 +163,15 @@ int main(int argc, char **argv){
                     fprintf(stderr, "bad -dx value, expected dx1_1..dx16_16\n");
                     return 1;
                 }
+            } else if(!strcmp(argv[i], "-q4c")){
+                setenv("MT_MTMD_Q4C", "1", 1);
+            } else if(!strcmp(argv[i], "-no-q4c")){
+                setenv("MT_MTMD_Q4C", "0", 1);
             } else if(np < 2) pos[np++] = argv[i];
         }
         if(np < 2 || !pos[0] || !pos[1]){ usage(argv[0]); return 1; }
         if(dxa) printf("\033[1;36m[mtmd]\033[0m packing %s -> %s  dx%d_%d\n", pos[0], pos[1], dxa, dxb);
         else    printf("\033[1;36m[mtmd]\033[0m packing %s -> %s\n", pos[0], pos[1]);
-        if(dxa) printf("\033[1;36m[mtmd]\033[0m dx mode: dx%d_%d\n", dxa, dxb);
         return cmd_convert(pos[0], pos[1], dxa, dxb);
     }
     if(!strcmp(cmd, "info") && argc >= 3) return cmd_info(argv[2]);

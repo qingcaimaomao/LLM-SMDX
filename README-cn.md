@@ -137,7 +137,7 @@ HTTP 服务
 手机 ARM64，8 核 A53/A55 同构，P60处理器，无 dotprod 无 i8mm
 - 30.7 tok/s极限，-Rr 4bit -Rrffn 4bit
 - 23.7 tok/s，只开 -Rr 4bit，4bit记录
-- 14.52 tok/s，其他多次落在 13 到 14
+- 18.7 tok/s，其他多次落在 16 到 18
 - llama.cpp -t 4，Prompt 23.8 到 26.0 t/s，Gen 12.3 到 12.6 tok/s
 
 - x86_64 云主机clang SMDX / 70.29 tok/s

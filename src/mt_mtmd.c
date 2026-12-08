@@ -1,6 +1,5 @@
 #include "mt_mtmd.h"
 #include "mt_dx.h"
-#include "mt_zip.h"
 #include "mt_quant.h"
 #include "mt_log.h"
 
@@ -10,6 +9,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* 图灵在诅咒你！ */
 static int mt_src_bits(uint32_t t){
@@ -59,87 +59,6 @@ long mt_mtml_nbytes(uint32_t type, uint32_t ndim, const uint32_t ne[4]){
  
 
  
-static int kv_str_array(mt_gguf_file *f, const char *key, const char ***out, uint64_t *n){
-    mt_gguf_kv *kv = mt_gguf_find_kv(f, key);
-    if(!kv || kv->type != MT_GGUF_TYPE_ARRAY || !kv->value){ *out = NULL; *n = 0; return -1; }
-    mt_gguf_array *a = (mt_gguf_array*)kv->value;
-    if(a->type != MT_GGUF_TYPE_STRING){ *out = NULL; *n = 0; return -1; }
-    *out = (const char**)a->items; *n = a->count;
-    return 0;
-}
-
-static int kv_u32(mt_gguf_file *f, const char *key, uint32_t *out){
-    mt_gguf_kv *kv = mt_gguf_find_kv(f, key);
-    if(!kv) return -1;
-    if(kv->type == MT_GGUF_TYPE_UINT32){ *out = (uint32_t)*(uint32_t*)kv->value; return 0; }
-    if(kv->type == MT_GGUF_TYPE_INT32) { *out = (uint32_t)*(int32_t*)kv->value;  return 0; }
-    return -1;
-}
-static int kv_f32(mt_gguf_file *f, const char *key, float *out){
-    mt_gguf_kv *kv = mt_gguf_find_kv(f, key);
-    if(!kv || kv->type != MT_GGUF_TYPE_FLOAT32) return -1;
-    *out = *(float*)kv->value; return 0;
-}
-
- 
-static uint8_t *build_mtmk(mt_gguf_file *f, size_t *out_len){
-    const char **toks = NULL, **merges = NULL;
-    uint64_t nt = 0, nm = 0;
-    kv_str_array(f, "tokenizer.ggml.tokens", &toks, &nt);
-    kv_str_array(f, "tokenizer.ggml.merges", &merges, &nm);
-
-     
-    if(nt > UINT32_MAX || nm > UINT32_MAX) return NULL;
-    size_t cap = 64;
-    for(uint64_t i = 0; i < nt; i++){
-        size_t L = toks[i] ? strlen(toks[i]) : 0;
-        if(L > SIZE_MAX - cap - 4) return NULL;
-        cap += 4 + L;
-    }
-    for(uint64_t i = 0; i < nm; i++){
-        size_t L = merges[i] ? strlen(merges[i]) : 0;
-        if(L > SIZE_MAX - cap - 4) return NULL;
-        cap += 4 + L;
-    }
-    if(cap > SIZE_MAX - 64) return NULL;
-    cap += 64;
-
-    uint8_t *b = (uint8_t*)malloc(cap);
-    if(!b) return NULL;
-    memset(b, 0, 40);
-    memcpy(b, "MTMK", 4);
-    w32(b + 4, MTMD_VERSION);
-    w32(b + 8, (uint32_t)nt);
-    w32(b + 12, (uint32_t)nm);
-     
-    const char *sp[6] = {"tokenizer.ggml.bos_token_id","tokenizer.ggml.eos_token_id",
-                         "tokenizer.ggml.unknown_token_id","tokenizer.ggml.padding_token_id",
-                         "tokenizer.ggml.add_bos_token","tokenizer.ggml.eos_token_id"};
-    for(int i = 0; i < 4; i++){
-        uint32_t v = 0xFFFFFFFFu;
-        kv_u32(f, sp[i], &v);
-        w32(b + 16 + i*4, v);
-    }
-    w32(b + 32, 0); w32(b + 36, 0);
-
-    size_t p = 40;
-    for(uint64_t i = 0; i < nt; i++){
-        const char *s = toks[i] ? toks[i] : "";
-        size_t L = strlen(s);
-        if(p + 4 + L > cap) break;
-        w32(b + p, (uint32_t)L); p += 4;
-        memcpy(b + p, s, L); p += L;
-    }
-    for(uint64_t i = 0; i < nm; i++){
-        const char *s = merges[i] ? merges[i] : "";
-        size_t L = strlen(s);
-        if(p + 4 + L > cap) break;
-        w32(b + p, (uint32_t)L); p += 4;
-        memcpy(b + p, s, L); p += L;
-    }
-    *out_len = p;
-    return b;
-}
 
  
 
@@ -176,579 +95,447 @@ static uint8_t *build_mtmv(mt_gguf_file *f, size_t *out_len){
     return b;
 }
 
- 
-typedef struct {
-    char  *data;
-    size_t len;
-    size_t cap;
-    int    err;
-} mt_json_buf;
+typedef struct { uint8_t *p; size_t n, cap; } mt_buf2;
+static int b2_reserve(mt_buf2 *b, size_t need){
+    if(b->n + need <= b->cap) return 0;
+    size_t nc = b->cap ? b->cap : 4096;
+    while(nc < b->n + need) nc *= 2;
+    uint8_t *np = (uint8_t*)realloc(b->p, nc);
+    if(!np) return -1;
+    b->p = np; b->cap = nc; return 0;
+}
+static int b2_put(mt_buf2 *b, const void *s, size_t n){
+    if(b2_reserve(b, n)) return -1;
+    if(n) memcpy(b->p + b->n, s, n);
+    b->n += n; return 0;
+}
+static int b32(mt_buf2 *b, uint32_t v){ uint8_t t[4]; w32(t,v); return b2_put(b,t,4); }
+static int b64(mt_buf2 *b, uint64_t v){ uint8_t t[8]; w64(t,v); return b2_put(b,t,8); }
 
-static int mjb_reserve(mt_json_buf *b, size_t extra){
-    if(b->err) return -1;
-    if(extra > SIZE_MAX - b->len - 1){ b->err = 1; return -1; }
-    size_t need = b->len + extra + 1;
-    if(need <= b->cap) return 0;
-    size_t cap = b->cap ? b->cap : 256;
-    while(cap < need){
-        if(cap > SIZE_MAX / 2){ cap = need; break; }
-        cap *= 2;
+static int enc_val(mt_buf2 *b, uint32_t gtype, void *val){
+    switch(gtype){
+    case MT_GGUF_TYPE_STRING: {
+        const char *s = val ? (const char*)val : "";
+        uint32_t n = (uint32_t)strlen(s);
+        if(b32(b,n)) return -1;
+        return b2_put(b,s,n);
     }
-    char *p = (char*)realloc(b->data, cap);
-    if(!p){ b->err = 1; return -1; }
-    b->data = p;
-    b->cap = cap;
-    return 0;
-}
-
-static int mjb_putc(mt_json_buf *b, char c){
-    if(mjb_reserve(b, 1) != 0) return -1;
-    b->data[b->len++] = c;
-    b->data[b->len] = 0;
-    return 0;
-}
-
-static int mjb_puts(mt_json_buf *b, const char *s){
-    size_t n = strlen(s);
-    if(mjb_reserve(b, n) != 0) return -1;
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = 0;
-    return 0;
-}
-
-static int mjb_printf(mt_json_buf *b, const char *fmt, ...){
-    va_list ap, ap2;
-    va_start(ap, fmt);
-    va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-    if(n < 0){ va_end(ap2); b->err = 1; return -1; }
-    if(mjb_reserve(b, (size_t)n) != 0){ va_end(ap2); return -1; }
-    int wrote = vsnprintf(b->data + b->len, b->cap - b->len, fmt, ap2);
-    va_end(ap2);
-    if(wrote != n){ b->err = 1; return -1; }
-    b->len += (size_t)n;
-    return 0;
-}
-
-static int mjb_json_string(mt_json_buf *b, const char *s){
-    if(!s) s = "";
-    if(mjb_putc(b, '"') != 0) return -1;
-    for(const unsigned char *p = (const unsigned char*)s; *p; p++){
-        switch(*p){
-            case '"':  if(mjb_puts(b, "\\\"") != 0) return -1; break;
-            case '\\': if(mjb_puts(b, "\\\\") != 0) return -1; break;
-            case '\b': if(mjb_puts(b, "\\b") != 0) return -1; break;
-            case '\f': if(mjb_puts(b, "\\f") != 0) return -1; break;
-            case '\n': if(mjb_puts(b, "\\n") != 0) return -1; break;
-            case '\r': if(mjb_puts(b, "\\r") != 0) return -1; break;
-            case '\t': if(mjb_puts(b, "\\t") != 0) return -1; break;
-            default:
-                if(*p < 0x20){
-                    char tmp[8];
-                    snprintf(tmp, sizeof tmp, "\\u%04x", (unsigned)*p);
-                    if(mjb_puts(b, tmp) != 0) return -1;
-                } else {
-                    if(mjb_putc(b, (char)*p) != 0) return -1;
-                }
-                break;
+    case MT_GGUF_TYPE_UINT32: case MT_GGUF_TYPE_INT32: case MT_GGUF_TYPE_FLOAT32:
+        return b32(b, *(uint32_t*)val);
+    case MT_GGUF_TYPE_UINT64: case MT_GGUF_TYPE_INT64:
+        return b64(b, *(uint64_t*)val);
+    case MT_GGUF_TYPE_FLOAT64: { float v = (float)*(double*)val; return b32(b, *(uint32_t*)&v); }
+    case MT_GGUF_TYPE_UINT8:  { uint32_t v=*(uint8_t*)val;  return b32(b,v); }
+    case MT_GGUF_TYPE_INT8:   { uint32_t v=(int32_t)*(int8_t*)val; return b32(b,v); }
+    case MT_GGUF_TYPE_UINT16: { uint32_t v=*(uint16_t*)val; return b32(b,v); }
+    case MT_GGUF_TYPE_INT16:  { uint32_t v=(int32_t)*(int16_t*)val; return b32(b,v); }
+    case MT_GGUF_TYPE_BOOL:   { uint32_t v=*(uint8_t*)val?1:0; return b32(b,v); }
+    case MT_GGUF_TYPE_ARRAY: {
+        mt_gguf_array *a = (mt_gguf_array*)val;
+        if(!a) return b32(b,0);
+        if(a->type != MT_GGUF_TYPE_STRING) return -1;
+        if(b32(b,(uint32_t)a->count)) return -1;
+        char **items = (char**)a->items;
+        for(uint64_t i=0;i<a->count;i++){
+            const char *s = items[i] ? items[i] : "";
+            uint32_t n = (uint32_t)strlen(s);
+            if(b32(b,n) || b2_put(b,s,n)) return -1;
         }
+        return 0;
     }
-    return mjb_putc(b, '"');
+    default: return -1;
+    }
 }
 
-static char *build_config_json(mt_gguf_file *f, size_t *out_len){
-    const char *arch = "unknown";
-    mt_gguf_kv *ka = mt_gguf_find_kv(f, "general.architecture");
-    if(ka && ka->type == MT_GGUF_TYPE_STRING) arch = (const char*)ka->value;
-    const char *name_c = "";
-    mt_gguf_kv *kn = mt_gguf_find_kv(f, "general.name");
-    if(kn && kn->type == MT_GGUF_TYPE_STRING) name_c = (const char*)kn->value;
-
-    mt_json_buf b = {0};
-    char key[128]; uint32_t v = 0;
-    float fv = 0;
-    const char **toks = NULL; uint64_t nt = 0;
-
-    if(mjb_puts(&b, "{\n  \"format\": \"mtmd\",\n  \"format_version\": ") != 0 ||
-       mjb_printf(&b, "%d", MTMD_VERSION) != 0 ||
-       mjb_puts(&b, ",\n  \"arch\": ") != 0 || mjb_json_string(&b, arch) != 0 ||
-       mjb_puts(&b, ",\n  \"name\": ") != 0 || mjb_json_string(&b, name_c) != 0 ||
-       mjb_puts(&b, ",\n") != 0) goto fail;
-
-    #define PUT_U(suffix, disp) \
-        do{ \
-            snprintf(key,sizeof key,"%s.%s",arch,suffix); \
-            if(mjb_printf(&b, "  \"%s\": ", disp) != 0) goto fail; \
-            if(kv_u32(f,key,&v)==0){ if(mjb_printf(&b, "%u", v) != 0) goto fail; } \
-            else { if(mjb_puts(&b, "null") != 0) goto fail; } \
-            if(mjb_puts(&b, ",\n") != 0) goto fail; \
-        }while(0);
-    PUT_U("block_count", "n_layers")
-    PUT_U("embedding_length", "n_embd")
-    PUT_U("attention.head_count", "n_heads")
-    PUT_U("attention.head_count_kv", "n_kv_heads")
-    PUT_U("feed_forward_length", "n_ff")
-    #undef PUT_U
-
-    snprintf(key,sizeof key,"%s.attention.layer_norm_rms_epsilon",arch);
-    if(kv_f32(f,key,&fv)==0){
-        if(mjb_printf(&b, "  \"rms_eps\": %.8g,\n", fv) != 0) goto fail;
+static uint32_t v2_type(uint32_t g){
+    switch(g){
+    case MT_GGUF_TYPE_STRING: return MTMD_KV_STRING;
+    case MT_GGUF_TYPE_UINT8: case MT_GGUF_TYPE_UINT16: case MT_GGUF_TYPE_UINT32:
+    case MT_GGUF_TYPE_BOOL:   return MTMD_KV_U32;
+    case MT_GGUF_TYPE_INT8: case MT_GGUF_TYPE_INT16: case MT_GGUF_TYPE_INT32: return MTMD_KV_I32;
+    case MT_GGUF_TYPE_UINT64: return MTMD_KV_U64;
+    case MT_GGUF_TYPE_FLOAT32: case MT_GGUF_TYPE_FLOAT64: return MTMD_KV_F32;
+    case MT_GGUF_TYPE_ARRAY: return MTMD_KV_STRARRAY;
+    default: return 0;
     }
-    snprintf(key,sizeof key,"%s.rope.freq_base",arch);
-    if(kv_f32(f,key,&fv)==0){
-        if(mjb_printf(&b, "  \"rope_theta\": %.8g,\n", fv) != 0) goto fail;
-    }
-    kv_str_array(f, "tokenizer.ggml.tokens", &toks, &nt);
-    if(mjb_printf(&b, "  \"vocab_size\": %llu\n}\n", (unsigned long long)nt) != 0) goto fail;
-    if(b.err) goto fail;
-    *out_len = b.len;
-    return b.data;
-
-fail:
-    free(b.data);
-    return NULL;
-}
-
-static char *build_mtmd_json(mt_gguf_file *f, const char *src, size_t *out_len,
-                             long wbytes, int ntensors){
-    mt_json_buf b = {0};
-    if(mjb_puts(&b, "{\n  \"format\": \"mtmd\",\n  \"version\": ") != 0 ||
-       mjb_printf(&b, "%d", MTMD_VERSION) != 0 ||
-       mjb_puts(&b, ",\n  \"container\": \"zip (stored)\",\n  \"source\": ") != 0 ||
-       mjb_json_string(&b, src) != 0 ||
-       mjb_puts(&b, ",\n  \"quant\": \"k-quant / gguf\",\n  \"tensors\": ") != 0 ||
-       mjb_printf(&b, "%d", ntensors) != 0 ||
-       mjb_puts(&b, ",\n  \"weight_bytes\": ") != 0 ||
-       mjb_printf(&b, "%ld", wbytes) != 0 ||
-       mjb_puts(&b, ",\n  \"members\": [\n    \"config.json\",\n    \"model.mtml\",\n"
-                    "    \"visuals.mtmv\",\n    \"vocab.mtmk\",\n    \"meta.mtb\"\n  ],\n"
-                    "  \"notes\": \"block layout follows GGUF quant types; see meta.mtb\",\n"
-                    "  \"created\": \"llm-smdx-mtmd\"\n}\n") != 0) goto fail;
-    if(b.err) goto fail;
-    *out_len = b.len;
-    (void)f;
-    return b.data;
-
-fail:
-    free(b.data);
-    return NULL;
 }
 
 /* 我觉得.mtmd格式是最烂的东西 */
 /* 这下好了，又多了个什么dx量化格式 */
+static int mt_dx_attn_on(void){
+    static int v = -1;
+    if(v < 0){ const char *e = getenv("MT_DX_ATTN"); v = (e && e[0] == '1'); }
+    return v;
+}
 
 int mt_mtmd_pack(const char *gguf_path, const char *out_path, int dxa, int dxb, int verbose){
     mt_gguf_file *f = mt_gguf_open(gguf_path, 1);
     if(!f){ mt_log_emit("[mtmd] cannot open %s\n", gguf_path); return -1; }
-
-    mt_log_emit("[mtmd] source: %s (%llu MB, %llu tensors)\n",
-            gguf_path, (unsigned long long)(f->file_size / 1048576),
-            (unsigned long long)f->tensor_count);
-
-     
-    if(f->tensor_count == 0 || f->tensor_count > (uint64_t)INT_MAX){
-        mt_log_emit("[mtmd] invalid tensor count\n");
-        mt_gguf_close(f); return -1;
-    }
     int n = (int)f->tensor_count;
-    mtml_entry *ent = (mtml_entry*)calloc((size_t)n, sizeof(mtml_entry));
-    uint8_t **qbuf = (uint8_t**)calloc((size_t)n, sizeof(uint8_t*));
-    if(!ent || !qbuf){ free(ent); free(qbuf); mt_gguf_close(f); return -1; }
-    long total = 0;
+    if(n <= 0 || n > (int)INT_MAX){ mt_gguf_close(f); return -1; }
+
     static int no_downgrade = -1;
     if(no_downgrade < 0){
         const char *e = getenv("MT_DX_NO_DOWNGRADE");
         no_downgrade = (e && atoi(e) > 0) ? 1 : 0;
     }
+
+    mt_buf2 kv = {0};
+    uint64_t kv_count = 0;
+    for(uint64_t i = 0; i < f->kv_count; i++){
+        mt_gguf_kv *k = &f->kvs[i];
+        uint32_t tc = v2_type(k->type);
+        if(!tc) continue;
+        mt_buf2 one = {0};
+        if(enc_val(&one, k->type, k->value) != 0){ free(one.p); continue; }
+        const char *key = k->key ? k->key : "";
+        uint32_t kn = (uint32_t)strlen(key);
+        b32(&kv, kn); b32(&kv, tc); b32(&kv, (uint32_t)one.n);
+        b2_put(&kv, key, kn); b2_put(&kv, one.p, one.n);
+        free(one.p);
+        kv_count++;
+    }
+
+    mt_buf2 dir = {0}, data = {0}, q4c = {0};
+    uint8_t **qbuf = (uint8_t**)calloc((size_t)n, sizeof(uint8_t*));
+    if(!qbuf){ free(kv.p); mt_gguf_close(f); return -1; }
+    int ndx = 0;
+    int nq4c = 0;
+    int want_q4c = 0;
+    { const char *e = getenv("MT_MTMD_Q4C");
+      if(e && e[0] && strcmp(e, "0") != 0) want_q4c = 1; }
+
+    mt_buf2 rr4idx = {0}, rr4data = {0};
+    int nrr4 = 0;
+    int want_rr4 = 0;
+    { const char *e = getenv("MT_MTMD_RR4"); want_rr4 = (e && e[0] == '1'); }
+    float *rr4tb = want_rr4 ? (float*)malloc((size_t)4 * 8192 * sizeof(float)) : NULL;
     /* 咯咯咯，咯咯哒，咯咯哒！
        滚开你这只死鸡 */
     for(int i = 0; i < n; i++){
         mt_gguf_tensor_info *ti = &f->tensors[i];
-        const char *tn = ti->name ? ti->name : "";
-        if(strlen(tn) >= sizeof(ent[i].name)){
-            mt_log_emit("[mtmd] tensor name too long: %.32s...\n", tn);
-            free(ent); mt_gguf_close(f); return -1;
-        }
-        snprintf(ent[i].name, sizeof(ent[i].name), "%s", tn);
-        if(ti->n_dims == 0 || ti->n_dims > 4){
-            mt_log_emit("[mtmd] bad tensor dims: %s\n", tn);
-            free(ent); mt_gguf_close(f); return -1;
-        }
-        for(int d = 0; d < 4; d++){
-            uint64_t dim = (d < (int)ti->n_dims) ? ti->dims[d] : 1;
-            if(dim == 0 || dim > UINT32_MAX){
-                mt_log_emit("[mtmd] tensor dim out of range: %s\n", tn);
-                free(ent); mt_gguf_close(f); return -1;
-            }
-            ent[i].ne[d] = (uint32_t)dim;
-        }
-        ent[i].type = ti->type;
-        ent[i].ndim = ti->n_dims;
-        long nb = mt_mtml_nbytes(ti->type, ti->n_dims, ent[i].ne);
-        if(nb <= 0){
-            mt_log_emit("[mtmd] unsupported tensor type %u for %s\n", ti->type, ti->name);
-            free(ent); mt_gguf_close(f); return -1;
-        }
-        if(nb > LONG_MAX - total){
-            mt_log_emit("[mtmd] tensor total too large\n");
-            free(ent); mt_gguf_close(f); return -1;
-        }
-        ent[i].nbytes = (uint64_t)nb;
-        ent[i].offset = (uint64_t)total;
-        total += nb;
+        uint32_t type = ti->type;
+        const uint8_t *src = NULL;
+        size_t nb = 0;
+        uint32_t ne[4] = {0,0,0,0};
+        for(int d=0; d<4; d++) ne[d] = (uint32_t)(d < (int)ti->n_dims ? ti->dims[d] : 1);
+        long base_nb = mt_mtml_nbytes(type, ti->n_dims, ne);
+        if(base_nb <= 0 || ti->offset > f->file_size ||
+           (uint64_t)base_nb > f->file_size - ti->offset){ mt_log_emit("[mtmd] bad tensor %s (type=%u nd=%u ne=%u,%u)\n", ti->name, type, ti->n_dims, ne[0], ne[1]); goto fail; }
+        src = f->data_base + ti->offset;
+        nb = (size_t)base_nb;
+
         if(dxa >= 1 && dxa <= 16 && dxb >= 1 && dxb <= 16 &&
-           ti->n_dims == 2 && ent[i].ne[0] % MT_DX_BLK == 0){
+           ti->n_dims == 2 && ti->dims[0] % MT_DX_BLK == 0){
+            if(!mt_dx_attn_on() && strstr(ti->name, "attn")) goto keep;
             int wa = dxa, wb = dxb;
             if(dxa == 4 && dxb == 2 &&
-               (strstr(tn, "token_embd") || strstr(tn, "output.weight") ||
-                strstr(tn, "attn_v") || strstr(tn, "ffn_down"))){ wa = 4; wb = 4; }
+               (strstr(ti->name,"token_embd") || strstr(ti->name,"output.weight") ||
+                strstr(ti->name,"attn_v") || strstr(ti->name,"ffn_down"))){ wa = 4; wb = 4; }
             if(no_downgrade){
-                int sbits = mt_src_bits(ti->type);
-                int dbits = wa > wb ? wa : wb;
-                if(sbits > dbits) continue;
+                int sbits = mt_src_bits(ti->type), dbits = wa > wb ? wa : wb;
+                if(sbits > dbits) goto keep;
             }
             uint32_t dxt = mt_dx_make(wa, wb);
-            long dnb = mt_mtml_nbytes(dxt, 2, ent[i].ne);
-            if(dnb > 0){
-                uint64_t dbase = f->data_section_offset;
-                if(ti->offset <= f->file_size - dbase &&
-                   (uint64_t)dnb <= f->file_size - dbase - ti->offset){
-                    uint8_t *qb = mt_dx_quantize_tensor(f->data_base + ti->offset, ti->type,
-                                                        (int)ent[i].ne[1], (int)ent[i].ne[0],
-                                                        wa, wb);
-                    if(qb){
-                        qbuf[i] = qb;
-                        ent[i].type = dxt;
-                        ent[i].nbytes = (uint64_t)dnb;
-                        total = total - nb + dnb;
-                        nb = dnb;
+            uint8_t *qb = mt_dx_quantize_tensor(src, ti->type, (int)ti->dims[1], (int)ti->dims[0], wa, wb);
+            if(qb){
+                long dnb = mt_mtml_nbytes(dxt, 2, ne);
+                if(dnb > 0){
+                    qbuf[i] = qb; type = dxt; src = qb; nb = (size_t)dnb; ndx++;
+                    int cp = 0;
+                    const void *qc = want_q4c ? mt_dx_q4k_cache(qb, dxt, (int)ne[1], (int)ne[0], &cp) : NULL;
+                    if(qc){
+                        int lite = mt_dx_q4k_lite(qb);
+                        size_t stride = mt_dx_q4k_stride(qb);
+                        size_t qs = (size_t)ne[1] * stride;
+                        if(qs > 0){
+                            b32(&q4c, (uint32_t)i); b32(&q4c, (uint32_t)lite);
+                            b64(&q4c, (uint64_t)stride); b64(&q4c, (uint64_t)qs);
+                            b2_put(&q4c, qc, qs); nq4c++;
+                        }
+                    }
+                    if(want_rr4 && rr4tb && ne[0] % 32 == 0 && ne[1] % 4 == 0 &&
+                       (strstr(ti->name, "ffn") || strstr(ti->name, "output.weight"))){
+                        int rc2 = (int)ne[1], cc2 = (int)ne[0];
+                        size_t grp = (size_t)(cc2 / 32) * MT_Q4R4_BLK;
+                        size_t tot = (size_t)(rc2 / 4) * grp;
+                        size_t rb2 = mt_dx_row_bytes(wa, wb, cc2);
+                        uint8_t *blob = (uint8_t*)malloc(tot);
+                        if(blob){
+                            for(int g2 = 0; g2 < rc2 / 4; g2++){
+                                for(int r2 = 0; r2 < 4; r2++)
+                                    mt_dx_dequant_row(dxt, qb + (size_t)(g2 * 4 + r2) * rb2,
+                                                      rr4tb + (size_t)r2 * cc2, cc2);
+                                mt_repack_f32_4rows_4bit(rr4tb, rr4tb + cc2, rr4tb + 2 * (size_t)cc2,
+                                                         rr4tb + 3 * (size_t)cc2,
+                                                         blob + (size_t)g2 * grp, cc2, NULL, NULL);
+                            }
+                            b32(&rr4idx, (uint32_t)i); b32(&rr4idx, 0);
+                            b64(&rr4idx, rr4data.n); b64(&rr4idx, tot);
+                            b2_put(&rr4data, blob, tot);
+                            free(blob);
+                            nrr4++;
+                        }
                     }
                 }
+                else free(qb);
             }
         }
-    }
-
-     
-    size_t mk_len = 0, mv_len = 0, cfg_len = 0, meta_len = 0, mj_len = 0;
-    uint8_t *mk  = build_mtmk(f, &mk_len);
-    uint8_t *mv  = build_mtmv(f, &mv_len);
-    char    *cfg = build_config_json(f, &cfg_len);
-    char    *mj  = build_mtmd_json(f, gguf_path, &mj_len, total, n);
-    if(f->data_section_offset == 0 || f->data_section_offset > (uint64_t)SIZE_MAX ||
-       !f->map_base || f->data_section_offset > f->file_size){
-        free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
-    }
-    uint8_t *meta = (uint8_t*)malloc((size_t)f->data_section_offset);
-    if(!mv || !cfg || !mj || !meta){
-        free(mk); free(mv); free(cfg); free(mj); free(meta); free(ent); mt_gguf_close(f); return -1;
-    }
-    memcpy(meta, f->map_base, (size_t)f->data_section_offset);
-    meta_len = (size_t)f->data_section_offset;
-
-     
-    size_t hdr_len = MTML_DATA_ALIGN;
-    if((size_t)n > (SIZE_MAX - 4096 - 64) / MTML_DIR_ENTRY){
-        mt_log_emit("[mtmd] directory too large\n");
-        free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
-    }
-    size_t dir_bytes = (size_t)n * MTML_DIR_ENTRY;
-    if(hdr_len < 64 + dir_bytes) hdr_len = 64 + dir_bytes + 4096;
-    uint8_t *mtml = (uint8_t*)calloc(1, hdr_len);
-    if(!mtml){ fprintf(stderr,"[mtmd] oom\n"); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1; }
-    memcpy(mtml, "MTML", 4);
-    w32(mtml + 4, MTMD_VERSION);
-    w32(mtml + 8, (uint32_t)n);
-    w32(mtml + 12, 1);                    
-    w64(mtml + 16, 64);                   
-    w64(mtml + 24, (uint64_t)hdr_len);    
-    for(int i = 0; i < n; i++){
-        uint8_t *e = mtml + 64 + (size_t)i * MTML_DIR_ENTRY;
-        memset(e, 0, MTML_DIR_ENTRY);
-        memcpy(e, ent[i].name, 63);           
-        w32(e + 64, ent[i].type);
-        w32(e + 68, ent[i].ndim);
-        for(int d = 0; d < 4; d++) w32(e + 72 + d*4, ent[i].ne[d]);
-        w64(e + 88, ent[i].offset);
-        w64(e + 96, ent[i].nbytes);
-    }
-
-     
-    mt_zip_writer *z = mt_zip_begin(out_path);
-    if(!z){ fprintf(stderr,"[mtmd] cannot create %s\n", out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1; }
-
-     
-    if(mt_zip_add(z, "mtmd.json", mj, mj_len) != 0 ||
-       mt_zip_add(z, "config.json", cfg, cfg_len) != 0 ||
-       mt_zip_add(z, "vocab.mtmk", mk, mk_len) != 0 ||
-       mt_zip_add(z, "visuals.mtmv", mv, mv_len) != 0 ||
-       mt_zip_add(z, "meta.mtb", meta, meta_len) != 0){
-        mt_log_emit("[mtmd] zip member write fail\n");
-        mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
-    }
-
-     
-
-    /* stream local header: 30 + name + 20-byte ZIP64 extra field */
-    uint64_t mtml_start = mt_zip_tell(z) + 30 + strlen("model.mtml") + 20;
-    uint64_t my_data_off = (uint64_t)hdr_len;
-    while(((mtml_start + my_data_off) % 32) != 0) my_data_off++;
-    w64(mtml + 24, my_data_off);
-    if(my_data_off != (uint64_t)hdr_len){
-         
-        size_t nh = (size_t)my_data_off;
-        uint8_t *nm2 = (uint8_t*)calloc(1, nh);
-        if(!nm2){ mt_log_emit("[mtmd] header realloc fail\n"); mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1; }
-        memcpy(nm2, mtml, (size_t)hdr_len);
-        free(mtml); mtml = nm2; hdr_len = nh;
-        w64(mtml + 24, my_data_off);
-    }
-
-     
-
-    if(mt_zip_stream_begin(z, "model.mtml", (uint64_t)hdr_len + (uint64_t)total) != 0){
-        mt_log_emit("[mtmd] stream begin fail\n");
-        mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
-    }
-    if(mt_zip_stream_write(z, mtml, hdr_len) != 0){
-        mt_log_emit("[mtmd] stream header write fail\n");
-        mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
-    }
-    for(int i = 0; i < n; i++){
-        mt_gguf_tensor_info *ti = &f->tensors[i];
-        uint64_t dbase = f->data_section_offset;
-        if(dbase > f->file_size ||
-           ti->offset > f->file_size - dbase ||
-           ent[i].nbytes > f->file_size - dbase - ti->offset){
-            mt_log_emit("[mtmd] tensor out of range: %s\n", ti->name);
-            mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
+    keep:
+        {
+            char name[64]; memset(name,0,sizeof name);
+            snprintf(name, sizeof name, "%s", ti->name ? ti->name : "");
+            uint32_t ne[4] = {0,0,0,0};
+            for(int d=0; d<4; d++) ne[d] = (uint32_t)(d < (int)ti->n_dims ? ti->dims[d] : 1);
+            b2_put(&dir, name, 64);
+            b32(&dir, type); b32(&dir, ti->n_dims);
+            for(int d=0; d<4; d++) b32(&dir, ne[d]);
+            b64(&dir, (uint64_t)data.n);
+            b64(&dir, (uint64_t)nb);
         }
-        const uint8_t *src = qbuf[i] ? qbuf[i] : (f->data_base + ti->offset);
-        if(mt_zip_stream_write(z, src, (size_t)ent[i].nbytes) != 0){
-            mt_log_emit("[mtmd] tensor copy fail: %s\n", ti->name);
-            mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
-        }
-    }
-    if(mt_zip_stream_end(z) != 0){
-        mt_log_emit("[mtmd] stream end fail\n");
-        mt_zip_discard(z); remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
-    }
-    if(mt_zip_end(z) != 0){
-        mt_log_emit("[mtmd] zip end fail\n");
-        remove(out_path); free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent); mt_gguf_close(f); return -1;
+        if(b2_put(&data, src, nb)) goto fail;
     }
 
-    struct stat st; stat(out_path, &st);
-    mt_log_emit("[mtmd] wrote %s (%.1f MB)\n",
-            out_path, (double)st.st_size / 1048576.0);
-    if(verbose){
-        mt_log_emit("[mtmd] %d tensors, data %.1f MB, header %zu B, members 6\n",
-                n, (double)total / 1048576.0, hdr_len);
-    }
+    size_t mk_len = 0;
+    uint8_t *mk = NULL;
+    size_t mv_len = 0;
+    uint8_t *mv = build_mtmv(f, &mv_len);
 
-    if(qbuf){
-        for(int i = 0; i < n; i++) free(qbuf[i]);
-        free(qbuf);
+    uint64_t hdr = MTMD_HDR;
+    uint64_t kv_off = hdr;
+    uint64_t kv_end = kv_off + kv.n;
+    uint64_t dir_off = kv_end, dir_end = dir_off + dir.n;
+    uint64_t data_off = dir_end, data_end = data_off + data.n;
+    uint64_t vocab_off = data_end, vocab_end = vocab_off + mk_len;
+    uint64_t vis_off = vocab_end, vis_end = vis_off + mv_len;
+    uint64_t q4c_off = vis_end, q4c_end = q4c_off + q4c.n;
+    uint64_t rr4i_off = q4c_end, rr4i_end = rr4i_off + rr4idx.n;
+    uint64_t rr4d_off = rr4i_end, rr4d_end = rr4d_off + rr4data.n;
+    uint64_t total = rr4d_end;
+
+    FILE *fp = fopen(out_path, "wb");
+    if(!fp){ mt_log_emit("[mtmd] cannot create %s\n", out_path); goto fail2; }
+    uint8_t h[MTMD_HDR]; memset(h,0,sizeof h);
+    memcpy(h, MTMD_MAGIC, 8);
+    w32(h+8, MTMD_VERSION); w32(h+12, 0);
+    w64(h+16, total);
+    w64(h+24, kv_off);   w64(h+32, kv.n);
+    w64(h+40, dir_off);  w64(h+48, dir.n);
+    w64(h+56, data_off); w64(h+64, data.n);
+    w64(h+72, vocab_off);w64(h+80, mk_len);
+    w64(h+88, vis_off);  w64(h+96, mv_len);
+    w64(h+104, kv_count);w64(h+112, (uint64_t)n);
+    w64(h+120, q4c_off); w64(h+128, q4c.n);
+    w64(h+136, (uint64_t)nq4c);
+    w64(h+144, rr4i_off); w64(h+152, rr4idx.n);
+    w64(h+160, rr4d_off); w64(h+168, rr4data.n);
+    w64(h+176, (uint64_t)nrr4);
+    if(fwrite(h,1,sizeof h,fp)!=sizeof h ||
+       fwrite(kv.p,1,kv.n,fp)!=kv.n ||
+       fwrite(dir.p,1,dir.n,fp)!=dir.n ||
+       fwrite(data.p,1,data.n,fp)!=data.n ||
+       (mk_len && fwrite(mk,1,mk_len,fp)!=mk_len) ||
+       (mv_len && fwrite(mv,1,mv_len,fp)!=mv_len) ||
+       (q4c.n && fwrite(q4c.p,1,q4c.n,fp)!=q4c.n) ||
+       (rr4idx.n && fwrite(rr4idx.p,1,rr4idx.n,fp)!=rr4idx.n) ||
+       (rr4data.n && fwrite(rr4data.p,1,rr4data.n,fp)!=rr4data.n)){
+        fclose(fp); remove(out_path); mt_log_emit("[mtmd] write failed\n"); goto fail2;
     }
-    free(mtml); free(meta); free(mk); free(mv); free(cfg); free(mj); free(ent);
+    fclose(fp);
+    mt_log_emit("[mtmd] wrote %s (%.1f MB, %d tensors, %llu kv, dx%d_%d, %d dx'd, %d q4c, %d rr4)\n",
+            out_path, (double)total/1048576.0, n, (unsigned long long)kv_count, dxa, dxb, ndx, nq4c, nrr4);
+    (void)verbose;
+    for(int i=0;i<n;i++) free(qbuf[i]);
+    free(qbuf); free(kv.p); free(dir.p); free(data.p); free(q4c.p); free(mk); free(mv);
+    free(rr4idx.p); free(rr4data.p); free(rr4tb);
     mt_gguf_close(f);
+    return 0;
+
+fail2:
+    free(mk); free(mv);
+fail:
+    free(rr4idx.p); free(rr4data.p); free(rr4tb);
+    for(int i=0;i<n;i++) free(qbuf[i]);
+    free(qbuf); free(kv.p); free(dir.p); free(data.p); free(q4c.p);
+    mt_gguf_close(f); return -1;
+}
+
+int mt_mtmd_is_file(const char *path){
+    int fd = open(path, O_RDONLY);
+    if(fd < 0) return 0;
+    uint8_t h[12];
+    int ok = (pread(fd,h,12,0)==12 && memcmp(h, MTMD_MAGIC, 8)==0 && r32(h+8)==MTMD_VERSION);
+    close(fd);
+    return ok;
+}
+
+static int dec_kvs(const uint8_t *p, uint64_t len, uint64_t count, mt_gguf_file *f){
+    uint64_t pos = 0;
+    f->kvs = calloc((size_t)(count?count:1), sizeof(mt_gguf_kv));
+    if(!f->kvs) return -1;
+    for(uint64_t i=0;i<count;i++){
+        if(pos+12>len) return -1;
+        uint32_t kn=r32(p+pos), tc=r32(p+pos+4), vn=r32(p+pos+8); pos+=12;
+        if(kn==0 || kn>4096 || pos+kn+vn>len) return -1;
+        char *key=malloc((size_t)kn+1);
+        if(!key) return -1;
+        memcpy(key,p+pos,kn); key[kn]=0; pos+=kn;
+        const uint8_t *v=p+pos; pos+=vn;
+        void *val=NULL; uint32_t gt=0;
+        switch(tc){
+        case MTMD_KV_STRING: {
+            if(vn < 4){free(key);return -1;}
+            uint32_t sl = r32(v);
+            if(sl > vn-4){free(key);return -1;}
+            val=malloc((size_t)sl+1); if(!val){free(key);return -1;}
+            memcpy(val,v+4,sl); ((char*)val)[sl]=0; gt=MT_GGUF_TYPE_STRING; break;
+        }
+        case MTMD_KV_U32: case MTMD_KV_I32: case MTMD_KV_F32: {
+            if(vn<4){free(key);return -1;}
+            val=malloc(4); if(!val){free(key);return -1;}
+            memcpy(val,v,4);
+            gt = (tc==MTMD_KV_U32)?MT_GGUF_TYPE_UINT32:(tc==MTMD_KV_I32)?MT_GGUF_TYPE_INT32:MT_GGUF_TYPE_FLOAT32;
+            break;
+        }
+        case MTMD_KV_U64: {
+            if(vn<8){free(key);return -1;}
+            val=malloc(8); if(!val){free(key);return -1;}
+            memcpy(val,v,8); gt=MT_GGUF_TYPE_UINT64; break;
+        }
+        case MTMD_KV_STRARRAY: {
+            if(vn<4){free(key);return -1;}
+            uint32_t cnt=r32(v); uint64_t q=4;
+            if(cnt>(1u<<20)){free(key);return -1;}
+            mt_gguf_array *arr=calloc(1,sizeof(mt_gguf_array));
+            if(!arr){free(key);return -1;}
+            arr->type=MT_GGUF_TYPE_STRING; arr->count=cnt;
+            char **items=(char**)calloc(cnt?cnt:1,sizeof(char*));
+            if(!items){free(arr);free(key);return -1;}
+            arr->items=items;
+            for(uint32_t j=0;j<cnt;j++){
+                if(q+4>vn){free(items);free(arr);free(key);return -1;}
+                uint32_t sl=r32(v+q);q+=4;
+                if(sl>vn-q){free(items);free(arr);free(key);return -1;}
+                char *s=malloc((size_t)sl+1);
+                if(!s){free(items);free(arr);free(key);return -1;}
+                memcpy(s,v+q,sl); s[sl]=0; q+=sl; items[j]=s;
+            }
+            val=arr; gt=MT_GGUF_TYPE_ARRAY; break;
+        }
+        default: free(key); return -1;
+        }
+        f->kvs[i].key=key; f->kvs[i].type=gt; f->kvs[i].value=val;
+        f->kv_count++;
+    }
     return 0;
 }
 
- 
-
-static int try_layout(const uint8_t *ml, uint32_t n, int ent, int nl){
-    int top = (int)(n < 6 ? n : 6);
-    for(int i = 0; i < top; i++){
-        const uint8_t *e = ml + 64 + (size_t)i * ent;
-        int seen_nul = 0;
-        for(int k = 0; k < nl; k++){
-            uint8_t c = e[k];
-            if(c == 0){ seen_nul = 1; break; }
-            if(c < 32 || c > 126) return 0;
-        }
-        if(!seen_nul) return 0;
-        uint32_t ty = r32(e + nl);
-        uint32_t nd = r32(e + nl + 4);
-        if(ty > 41 && !mt_dx_is(ty)) return 0;
-        if(nd < 1 || nd > 4) return 0;
-    }
-    return 1;
-}
-
- 
-
-int mt_mtml_layout(const uint8_t *ml, uint32_t n, int *nmlen, int *f_type, int *f_ndim, int *f_ne, int *f_off){
-    if(try_layout(ml, n, 104, 64)){
-        if(nmlen) *nmlen=64;
-        if(f_type) *f_type=64;
-        if(f_ndim) *f_ndim=68;
-        if(f_ne) *f_ne=72;
-        if(f_off) *f_off=88;
-        return 104;
-    }
-    if(try_layout(ml, n, 72, 32)){
-        if(nmlen) *nmlen=32;
-        if(f_type) *f_type=32;
-        if(f_ndim) *f_ndim=36;
-        if(f_ne) *f_ne=40;
-        if(f_off) *f_off=56;
-        return 72;
-    }
-    if(nmlen) *nmlen=64;
-    if(f_type) *f_type=64;
-    if(f_ndim) *f_ndim=68;
-    if(f_ne) *f_ne=72;
-    if(f_off) *f_off=88;
-    return 104;
-}
-
 mt_gguf_file *mt_mtmd_open(const char *path, int prefer_mmap){
-    mt_zip *z = mt_zip_open(path);
-    if(!z){ mt_log_emit("[mtmd] not a zip: %s\n", path); return NULL; }
-
-    const mt_zip_entry *e_meta = mt_zip_find(z, "meta.mtb");
-    const mt_zip_entry *e_ml   = mt_zip_find(z, "model.mtml");
-    if(!e_meta || !e_ml){
-        mt_log_emit("[mtmd] missing meta.mtb or model.mtml\n");
-        mt_zip_close(z); return NULL;
-    }
-
-     
-    size_t meta_len = 0;
-    uint8_t *meta = mt_zip_read(z, e_meta, &meta_len);
-    if(!meta){ mt_zip_close(z); return NULL; }
-
-    mt_gguf_file *f = (mt_gguf_file*)calloc(1, sizeof(*f));
-    if(!f){ free(meta); mt_zip_close(z); return NULL; }
-    f->fd = -1;
-    if(mt_gguf_parse_header(meta, (uint64_t)meta_len, f) != 0){
-        mt_log_emit("[mtmd] meta.mtb parse failed\n");
-        free(meta); mt_gguf_close(f); mt_zip_close(z); return NULL;
-    }
-     
-
-    f->meta_buf = meta;
-
-     
     int fd = open(path, O_RDONLY);
-    if(fd < 0){ mt_gguf_close(f); mt_zip_close(z); return NULL; }
+    if(fd < 0) return NULL;
     struct stat st;
-    if(fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX){
-        close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
+    if(fstat(fd,&st)!=0 || st.st_size < MTMD_HDR || (uint64_t)st.st_size > (uint64_t)SIZE_MAX){
+        close(fd); return NULL;
     }
-    uint64_t fsz = (uint64_t)st.st_size;
-    uint8_t *base = NULL; int mm_ok = 0;
+    uint64_t fsz=(uint64_t)st.st_size;
+    uint8_t h[MTMD_HDR];
+    if(pread(fd,h,MTMD_HDR,0)!=MTMD_HDR ||
+       memcmp(h,MTMD_MAGIC,8)!=0 || r32(h+8)!=MTMD_VERSION){
+        close(fd); return NULL;
+    }
+    uint64_t total=r64(h+16);
+    uint64_t kv_off=r64(h+24), kv_len=r64(h+32);
+    uint64_t dir_off=r64(h+40), dir_len=r64(h+48);
+    uint64_t data_off=r64(h+56), data_len=r64(h+64);
+    uint64_t kv_count=r64(h+104), ntensor=r64(h+112);
+    uint64_t q4c_off=r64(h+120), q4c_len=r64(h+128), q4c_count=r64(h+136);
+    uint64_t rr4i_off=r64(h+144), rr4i_len=r64(h+152);
+    uint64_t rr4d_off=r64(h+160), rr4d_len=r64(h+168);
+    uint64_t rr4_count=r64(h+176);
+    if(total>fsz || kv_off>fsz || kv_len>fsz-kv_off ||
+       dir_off>fsz || dir_len>fsz-dir_off ||
+       data_off>fsz || data_len>fsz-data_off ||
+       (q4c_len && (q4c_off>fsz || q4c_len>fsz-q4c_off)) ||
+       (rr4i_len && (rr4i_off>fsz || rr4i_len>fsz-rr4i_off)) ||
+       (rr4d_len && (rr4d_off>fsz || rr4d_len>fsz-rr4d_off)) ||
+       ntensor>(1u<<20) || kv_count>(1u<<20) || rr4_count>(1u<<20)){ close(fd); return NULL; }
+
+    uint8_t *base=NULL; int mm=0;
     if(prefer_mmap){
-        void *m = mmap(NULL, fsz, PROT_READ, MAP_SHARED, fd, 0);
-        if(m != MAP_FAILED){ base = (uint8_t*)m; mm_ok = 1;
-            madvise(m, fsz, MADV_SEQUENTIAL); }
+        void *m=mmap(NULL,fsz,PROT_READ,MAP_SHARED,fd,0);
+        if(m!=MAP_FAILED){ base=(uint8_t*)m; mm=1; madvise(m,fsz,MADV_SEQUENTIAL); }
     }
     if(!base){
-        base = (uint8_t*)malloc(fsz);
-        if(!base){ close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL; }
-        if(pread(fd, base, fsz, 0) != (ssize_t)fsz){ free(base); close(fd); mt_gguf_close(f); return NULL; }
-    }
-
-     
-    uint64_t ml_abs = e_ml->data_off;          
-    uint64_t ml_len = e_ml->csize;
-    if(ml_abs > fsz || ml_len < 64 || ml_len > fsz - ml_abs){
-        mt_log_emit("[mtmd] model.mtml out of range\n");
-        if(mm_ok) munmap(base, fsz); else free(base);
-        close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
-    }
-    const uint8_t *ml = base + ml_abs;
-    if(memcmp(ml, "MTML", 4) != 0){
-        mt_log_emit("[mtmd] model.mtml magic mismatch\n");
-        if(mm_ok) munmap(base, fsz); else free(base);
-        close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
-    }
-    uint32_t n    = r32(ml + 8);
-    uint64_t doff = r64(ml + 24);
-    if(n > (uint32_t)((ml_len - 64) / 72) || doff > ml_len){
-        mt_log_emit("[mtmd] model.mtml directory out of range (n=%u, doff=%llu)\n",
-                    n, (unsigned long long)doff);
-        if(mm_ok) munmap(base, fsz); else free(base);
-        close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
-    }
-
-     
-
-    int ent, nmlen, f_type, f_ndim, f_ne, f_off;
-    int probe_n = (int)(n < 6u ? n : 6u);
-    int can104 = ((uint64_t)(64 + probe_n * 104) <= ml_len);
-    int can72  = ((uint64_t)(64 + probe_n * 72) <= ml_len);
-    if(can72 && try_layout(ml, n, 72, 32)){
-        ent = 72; nmlen = 32; f_type = 32; f_ndim = 36; f_ne = 40; f_off = 56;
-    } else if(can104 && try_layout(ml, n, MTML_DIR_ENTRY, 64)){
-        ent = MTML_DIR_ENTRY; nmlen = 64; f_type = 64; f_ndim = 68; f_ne = 72; f_off = 88;
-    } else {
-        ent = MTML_DIR_ENTRY; nmlen = 64; f_type = 64; f_ndim = 68; f_ne = 72; f_off = 88;
-        mt_log_emit("[mtmd] WARN: could not verify tensor dir layout, assuming %d bytes\n", ent);
-    }
-    if(g_mt_verbose)
-        mt_log_emit("[mtmd] dir entry = %d bytes (n=%u, doff=%llu)\n", ent, n, (unsigned long long)doff);
-    if(doff < 64 + (uint64_t)n * (uint64_t)ent ||
-       ml_abs > fsz || doff > fsz - ml_abs){
-        mt_log_emit("[mtmd] model.mtml data offset out of range (doff=%llu, n=%u, ent=%d)\n",
-                    (unsigned long long)doff, n, ent);
-        if(mm_ok) munmap(base, fsz); else free(base);
-        close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
-    }
-    if((uint64_t)n * (uint64_t)ent + 64 > ml_len){
-        mt_log_emit("[mtmd] tensor dir overruns model.mtml (n=%u, ent=%d)\n", n, ent);
-        if(mm_ok) munmap(base, fsz); else free(base);
-        close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
-    }
-
-     
-    mt_gguf_tensor_info *ti = (mt_gguf_tensor_info*)calloc(n ? n : 1, sizeof(*ti));
-    if(!ti){
-        mt_log_emit("[mtmd] tensor info alloc failed (n=%u)\n", n);
-        if(mm_ok) munmap(base, fsz); else free(base);
-        close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
-    }
-    for(uint32_t i = 0; i < n; i++){
-        const uint8_t *e = ml + 64 + (size_t)i * ent;
-        char nm[65]; memcpy(nm, e, nmlen); nm[nmlen] = 0;
-        ti[i].name = strdup(nm);
-        if(!ti[i].name){
-            for(uint32_t j = 0; j < i; j++) free(ti[j].name);
-            free(ti);
-            if(mm_ok) munmap(base, fsz); else free(base);
-            close(fd); mt_gguf_close(f); mt_zip_close(z); return NULL;
+        base=(uint8_t*)malloc((size_t)fsz);
+        if(!base){ close(fd); return NULL; }
+        size_t got=0;
+        while(got<(size_t)fsz){
+            ssize_t r=pread(fd,base+got,(size_t)fsz-got,(off_t)got);
+            if(r<=0){ free(base); close(fd); return NULL; }
+            got+=(size_t)r;
         }
-        ti[i].type = r32(e + f_type);
-        ti[i].n_dims = r32(e + f_ndim);
-        for(int d = 0; d < 4; d++) ti[i].dims[d] = r32(e + f_ne + d*4);
-        ti[i].offset = r64(e + f_off);
     }
 
-     
-    for(uint64_t i = 0; i < f->tensor_count; i++) free(f->tensors[i].name);
-    free(f->tensors);
-    f->tensors = ti;
-    f->tensor_count = n;
+    mt_gguf_file *f=(mt_gguf_file*)calloc(1,sizeof(*f));
+    if(!f){ if(mm)munmap(base,fsz); else free(base); close(fd); return NULL; }
+    f->fd=fd; f->file_size=fsz; f->use_mmap=mm;
+    f->map_base=base; f->map_len=fsz;
+    f->version=MTMD_VERSION;
 
-    f->fd = fd;
-    f->file_size = fsz;
-    f->map_base = base;
-    f->map_len = fsz;
-    f->use_mmap = mm_ok;
-    if(doff > UINT64_MAX - ml_abs){ mt_gguf_close(f); mt_zip_close(z); return NULL; }
-    f->data_section_offset = ml_abs + doff;
-    if(f->data_section_offset > fsz){ mt_gguf_close(f); mt_zip_close(z); return NULL; }
-    f->data_base = base + f->data_section_offset;
-    if(mt_gguf_validate_tensor_layout(f) != 0){
-        mt_log_emit("[mtmd] tensor layout invalid\n");
-        mt_gguf_close(f); mt_zip_close(z); return NULL;
+    if(dec_kvs(base+kv_off, kv_len, kv_count, f)!=0){
+        mt_log_emit("[mtmd] metadata decode failed\n");
+        mt_gguf_close(f); return NULL;
+    }
+    if(dir_len < ntensor*MTMD_DIR_ENTRY){ mt_log_emit("[mtmd] directory truncated\n"); mt_gguf_close(f); return NULL; }
+    f->tensors=calloc((size_t)(ntensor?ntensor:1),sizeof(mt_gguf_tensor_info));
+    if(!f->tensors){ mt_gguf_close(f); return NULL; }
+    f->tensor_count=ntensor;
+    for(uint64_t i=0;i<ntensor;i++){
+        const uint8_t *e=base+dir_off+(size_t)i*MTMD_DIR_ENTRY;
+        f->tensors[i].name=strdup((const char*)e);
+        if(!f->tensors[i].name){ mt_gguf_close(f); return NULL; }
+        f->tensors[i].type=r32(e+64);
+        f->tensors[i].n_dims=r32(e+68);
+        for(int d=0;d<4;d++) f->tensors[i].dims[d]=r32(e+72+d*4);
+        f->tensors[i].offset=r64(e+88);
+    }
+    f->data_section_offset=data_off;
+    f->data_base=base+data_off;
+
+    if(rr4_count > 0 && rr4i_len >= rr4_count * 24){
+        for(uint64_t k = 0; k < rr4_count; k++){
+            const uint8_t *e = base + rr4i_off + k * 24;
+            uint32_t idx = r32(e), grp = r32(e + 4);
+            uint64_t off = r64(e + 8), len = r64(e + 16);
+            if(idx >= ntensor || off > rr4d_len || len > rr4d_len - off) continue;
+            if(grp == 0 || len == 0) continue;
+            f->tensors[idx].q5r_cache = base + rr4d_off + off;
+            f->tensors[idx].q5r_bytes = (size_t)len;
+            f->tensors[idx].q5r_borrowed = 1;
+        }
+    }
+    if(mt_gguf_validate_tensor_layout(f)!=0){
+        mt_log_emit("[mtmd] tensor layout invalid\n"); mt_gguf_close(f); return NULL;
+    }
+    if(q4c_len && q4c_count){
+        const uint8_t *cp = base + q4c_off;
+        uint64_t qpos = 0;
+        for(uint64_t k = 0; k < q4c_count && qpos + 24 <= q4c_len; k++){
+            uint32_t tidx = r32(cp+qpos), lite = r32(cp+qpos+4);
+            uint64_t stride = r64(cp+qpos+8), nb = r64(cp+qpos+16);
+            qpos += 24;
+            if(nb > q4c_len - qpos || stride == 0 || tidx >= ntensor) break;
+            mt_gguf_tensor_info *ti = &f->tensors[tidx];
+            const void *W = f->data_base + ti->offset;
+            mt_dx_q4c_register(W, (int)ti->dims[1], (int)ti->dims[0],
+                               (void*)(cp+qpos), (size_t)stride, (int)lite);
+            qpos += nb;
+        }
     }
 
-    mt_zip_close(z);
+
     if(g_mt_verbose)
-        mt_log_emit(MTC_DIM "[mtmd] loaded %s (%u tensors, data@%llu)" MTC_RST "\n",
-                path, n, (unsigned long long)f->data_section_offset);
+        mt_log_emit(MTC_DIM "[mtmd] loaded %s (%llu tensors, %llu kv, data@%llu)" MTC_RST "\n",
+                path,(unsigned long long)ntensor,(unsigned long long)kv_count,(unsigned long long)data_off);
     return f;
 }

@@ -159,16 +159,13 @@ mt_bpe *mt_bpe_load(mt_gguf_file *f){
     for(int i = 0; i < n_vocab; i++){
         char buf[BPE_TOKEN_MAX];
         int n = token_to_bytes(b->vocab[i], buf, sizeof(buf));
-        if(n > 0) ht_insert(b, buf, n, i);
-    }
-     
-    for(int i = 0; i < n_vocab; i++){
-        char buf[BPE_TOKEN_MAX];
-        int n = token_to_bytes(b->vocab[i], buf, sizeof(buf));
-        if(n != 1) continue;
-        int cp = byte_to_cp((unsigned char)buf[0]);
-        if(cp >= 0 && cp < 324 && b->byte_map[cp] < 0)
-            b->byte_map[cp] = i;
+        if(n <= 0) continue;
+        ht_insert(b, buf, n, i);
+        if(n == 1){
+            int cp = byte_to_cp((unsigned char)buf[0]);
+            if(cp >= 0 && cp < 324 && b->byte_map[cp] < 0)
+                b->byte_map[cp] = i;
+        }
     }
 
     mt_gguf_kv *mkv = mt_gguf_find_kv(f, "tokenizer.ggml.merges");

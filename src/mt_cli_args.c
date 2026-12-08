@@ -34,6 +34,12 @@ void mt_args_default(mt_cli_args *a){
     a->no_error     = 0;
     a->http_port    = 13005;
     a->http_key     = NULL;
+    a->no_ep        = 0;
+    a->ep_yes       = 0;
+    a->ep_no        = 0;
+    a->web          = 0;
+    a->web_port     = 8080;
+    a->web_lang     = "cn";
 }
 
 void mt_args_help(void){
@@ -82,6 +88,14 @@ void mt_args_help(void){
         "  " MT_O "-no-error" MT_R "      skip the pre-flight memory check (run at your own risk)\n"
         "  " MT_O "-http-port" MT_R " <N>  change the listen port\n"
         "  " MT_O "-http-key" MT_R " <str> require Authorization: Bearer <str>\n"
+        "\n" MT_S "WEB" MT_R "\n"
+        "  " MT_O "-web" MT_R " <cn|en> [port] serve web/ folder as chat UI  " MT_D "[default off]" MT_R "\n"
+        "               " MT_D "port default 8080; shares this CLI's context" MT_R "\n"
+        "               " MT_D "example: -web cn 8080" MT_R "\n"
+        "\n" MT_S "EXTENSIONS" MT_R "\n"
+        "  " MT_O "-no-ep" MT_R "         skip loading ep/*.sxep packages\n"
+        "  " MT_O "-ep-yes" MT_R "        auto-approve extensions that ask to take over the CLI loop\n"
+        "  " MT_O "-ep-no" MT_R "         refuse to load them at all\n"
         "\n" MT_S "DEBUG" MT_R "\n"
         "  " MT_O "-Rr" MT_R " <4bit|5bit>  Q5_0 权重重排精度                         " MT_D "[default 5bit]" MT_R "\n"
         "               " MT_D "4bit 少读约 1/4 字节，但会改变数值（重新量化）" MT_R "\n"
@@ -189,7 +203,28 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
             continue;
         }
         if(!strcmp(k,"-http")){ a->http=1; continue; }
+        if(!strcmp(k,"-no-ep")){ a->no_ep=1; continue; }
+        if(!strcmp(k,"-ep-yes")){ a->ep_yes=1; continue; }
+        if(!strcmp(k,"-ep-no")){ a->ep_no=1; continue; }
         if(!strcmp(k,"-no-error")){ a->no_error=1; continue; }
+        if(!strcmp(k,"-web") && i+1<argc){
+            const char *lang = argv[++i];
+            if(strcmp(lang,"cn") && strcmp(lang,"en")){
+                fprintf(stderr,"-web language must be cn or en, got: %s\n", lang); return -1;
+            }
+            a->web = 1;
+            a->web_lang = lang;
+            if(i+1<argc && argv[i+1][0] != '-'){
+                long x = 0;
+                if(parse_long_opt(argv[++i], 1, 65535, &x)){
+                    fprintf(stderr,"-web port must be 1..65535\n"); return -1;
+                }
+                a->web_port = (int)x;
+            }
+            a->http = 1;
+            a->http_port = a->web_port;
+            continue;
+        }
         if(i+1>=argc){
             fprintf(stderr,"missing value for %s\n",k); return -1;
         }
