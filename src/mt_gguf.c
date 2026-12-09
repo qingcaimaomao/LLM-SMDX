@@ -107,6 +107,143 @@ static uint64_t mt_tensor_bytes(const mt_gguf_tensor_info *ti);
 
 static int mt_build_name_idx(mt_gguf_file *f);
 
+static int shard_map(const char *path, int prefer_mmap, int is_first, mt_gguf_shard *sh){
+    int fd = open(path, O_RDONLY);
+    if(fd < 0){ gguf_set_err("cannot open '%s': %s", path, strerror(errno)); return -1; }
+    struct stat st;
+    if(fstat(fd,&st)!=0 || st.st_size < (off_t)24){
+        gguf_set_err("cannot stat '%s'", path); close(fd); return -1;
+    }
+    uint64_t fs = (uint64_t)st.st_size;
+    uint8_t *base = NULL; int mm = 0;
+    if(prefer_mmap){
+        void *m = mmap(NULL, fs, PROT_READ, MAP_SHARED, fd, 0);
+        if(m != MAP_FAILED){ base=(uint8_t*)m; mm=1; madvise(m,fs,MADV_SEQUENTIAL); }
+    }
+    if(!base){
+        base = malloc((size_t)fs);
+        if(!base){
+            void *m = mmap(NULL, fs, PROT_READ, MAP_SHARED, fd, 0);
+            if(m==MAP_FAILED){ gguf_set_err("out of memory reading '%s'", path); close(fd); return -1; }
+            base=(uint8_t*)m; mm=1; madvise(m,fs,MADV_SEQUENTIAL);
+        }else{
+            size_t got=0;
+            while(got<fs){
+                ssize_t r=pread(fd,base+got,(size_t)(fs-got),(off_t)got);
+                if(r<=0){ gguf_set_err("read error on '%s'",path); free(base); close(fd); return -1; }
+                got+=(size_t)r;
+            }
+        }
+    }
+    (void)is_first;
+    sh->fd=fd; sh->map_base=base; sh->map_len=(size_t)fs; sh->use_mmap=mm; sh->file_size=fs;
+    return 0;
+}
+
+static int mt_gguf_load_shards(mt_gguf_file *f, const char *path, int split_count, int prefer_mmap){
+    if(split_count < 2 || split_count > 1024) return -1;
+
+    const char *slash = strrchr(path, '/');
+    const char *bn = slash ? slash+1 : path;
+    const char *of = strstr(bn, "-of-");
+    if(!of) return -1;
+    const char *d0 = of;
+    while(d0 > bn && d0[-1] >= '0' && d0[-1] <= '9') d0--;
+    if(d0 == bn || d0[-1] != '-') return -1;
+    const char *num_start = d0;
+    size_t num_w = (size_t)(of - num_start);
+    const char *total_start = of + 4;
+    const char *tp = total_start;
+    while(*tp >= '0' && *tp <= '9') tp++;
+    size_t total_w = (size_t)(tp - total_start);
+    if(num_w == 0 || total_w == 0) return -1;
+
+    size_t prefix_len = (size_t)(num_start - path);
+    char wbuf[24];
+    snprintf(wbuf, sizeof(wbuf), "%%0%dd", (int)num_w);
+    char pat[2048];
+    snprintf(pat, sizeof(pat), "%.*s%s-of-%.*s%s", (int)prefix_len, path, wbuf, (int)total_w, total_start, tp);
+    if(num_w > 16 || strlen(pat) >= sizeof(pat)) return -1;
+
+    f->shards = (mt_gguf_shard*)calloc((size_t)split_count, sizeof(mt_gguf_shard));
+    if(!f->shards) return -1;
+    f->nshards = 1;
+    f->shards[0].fd=f->fd; f->shards[0].map_base=f->map_base; f->shards[0].map_len=f->map_len;
+    f->shards[0].use_mmap=f->use_mmap; f->shards[0].file_size=f->file_size;
+    f->shards[0].data_section_offset=f->data_section_offset; f->shards[0].data_base=f->data_base;
+    f->fd=-1; f->map_base=NULL; f->map_len=0;
+
+    for(uint64_t i=0;i<f->tensor_count;i++) f->tensors[i].shard = 0;
+
+    for(int s=1; s<split_count; s++){
+        char spath[2048];
+        int fileno = s + 1;
+        snprintf(spath, sizeof(spath), pat, fileno);
+        mt_gguf_shard sh; memset(&sh,0,sizeof(sh));
+        if(shard_map(spath, prefer_mmap, 0, &sh)!=0) goto fail;
+
+        mt_gguf_file tf; memset(&tf,0,sizeof(tf));
+        tf.fd=sh.fd; tf.file_size=sh.file_size; tf.use_mmap=sh.use_mmap;
+        tf.map_base=sh.map_base; tf.map_len=sh.map_len;
+        if(mt_gguf_parse_header(sh.map_base, sh.file_size, &tf)!=0){
+            gguf_set_err("bad header in shard '%s'", spath);
+            if(sh.use_mmap) munmap(sh.map_base,sh.map_len); else free(sh.map_base);
+            close(sh.fd); goto fail;
+        }
+
+        uint64_t old = f->tensor_count;
+        uint64_t add = tf.tensor_count;
+        if(old > (1ULL<<24) - add) goto fail_shard;
+        mt_gguf_tensor_info *nt = (mt_gguf_tensor_info*)realloc(
+            f->tensors, (size_t)(old+add)*sizeof(mt_gguf_tensor_info));
+        if(!nt) goto fail_shard;
+        f->tensors = nt;
+        for(uint64_t j=0;j<add;j++){
+            f->tensors[old+j] = tf.tensors[j];
+            f->tensors[old+j].shard = s;
+        }
+        f->tensor_count = old + add;
+
+        sh.data_section_offset = tf.data_section_offset;
+        sh.data_base = sh.map_base + tf.data_section_offset;
+        f->shards[s] = sh;
+        f->nshards = s+1;
+
+        if(tf.kvs){
+            for(uint64_t k=0;k<tf.kv_count;k++){ free(tf.kvs[k].key); free_kv_value(tf.kvs[k].type, tf.kvs[k].value); }
+            free(tf.kvs);
+        }
+        free(tf.tensors);
+        continue;
+
+fail_shard:
+        if(tf.kvs){
+            for(uint64_t k=0;k<tf.kv_count;k++){ free(tf.kvs[k].key); free_kv_value(tf.kvs[k].type, tf.kvs[k].value); }
+            free(tf.kvs);
+        }
+        free(tf.tensors);
+        if(sh.use_mmap) munmap(sh.map_base,sh.map_len); else free(sh.map_base);
+        close(sh.fd);
+        goto fail;
+    }
+
+    if(f->name_idx){ free(f->name_idx); f->name_idx=NULL; f->name_idx_cap=0; }
+    if(mt_build_name_idx(f)!=0) goto fail;
+    return 0;
+
+fail:
+    gguf_set_err("failed to load all %d shards (loaded %d) for '%s'", split_count, f->nshards, path);
+    return -1;
+}
+
+static const mt_gguf_shard *shard_of(const mt_gguf_file *f, const mt_gguf_tensor_info *ti){
+    if(!f || !ti) return NULL;
+    if(f->nshards <= 1) return NULL;
+    int s = ti->shard;
+    if(s < 0 || s >= f->nshards) return NULL;
+    return &f->shards[s];
+}
+
 mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
     g_gguf_err[0] = 0;
     {
@@ -172,6 +309,18 @@ mt_gguf_file *mt_gguf_open(const char *path,int prefer_mmap){
 
     mt_build_name_idx(f);
     f->data_base=base+f->data_section_offset;
+
+    {
+        mt_gguf_kv *kvc = mt_gguf_find_kv(f, "split.count");
+        int split_count = kvc && kvc->type == MT_GGUF_TYPE_UINT16
+                          ? *(uint16_t*)kvc->value : 0;
+        if(split_count > 1){
+            if(mt_gguf_load_shards(f, path, split_count, prefer_mmap) != 0){
+                gguf_set_err("cannot load %d shards for '%s'", split_count, path);
+                goto fail;
+            }
+        }
+    }
     return f;
 
 fail:
@@ -264,11 +413,23 @@ void mt_gguf_close(mt_gguf_file *f){
     if(f->q4_out_cache){ free(f->q4_out_cache); f->q4_out_cache = NULL; f->q4_out_bytes = 0; }
 
     if(f->name_idx){ free(f->name_idx); f->name_idx = NULL; }
-    if(f->map_base){
-        if(f->use_mmap)munmap(f->map_base,f->map_len);
-        else free(f->map_base);
+    if(f->nshards > 1 && f->shards){
+        for(int s=0;s<f->nshards;s++){
+            mt_gguf_shard *sh = &f->shards[s];
+            if(sh->map_base){
+                if(sh->use_mmap) munmap(sh->map_base, sh->map_len);
+                else free(sh->map_base);
+            }
+            if(sh->fd>=0) close(sh->fd);
+        }
+        free(f->shards);
+    }else{
+        if(f->map_base){
+            if(f->use_mmap)munmap(f->map_base,f->map_len);
+            else free(f->map_base);
+        }
+        if(f->fd>=0)close(f->fd);
     }
-    if(f->fd>=0)close(f->fd);
     if(f->kvs){
         for(uint64_t i=0;i<f->kv_count;i++){free(f->kvs[i].key);free_kv_value(f->kvs[i].type, f->kvs[i].value);}
         free(f->kvs);
@@ -333,26 +494,54 @@ int mt_gguf_validate_tensor_layout(mt_gguf_file *f){
 
 const uint8_t *mt_gguf_tensor_data(mt_gguf_file *f,const mt_gguf_tensor_info *ti){
 
-    if(!f || !f->data_base || !ti) return NULL;
+    if(!f || !ti) return NULL;
+    const mt_gguf_shard *sh = shard_of(f, ti);
+    const uint8_t *data_base = sh ? sh->data_base : f->data_base;
+    uint64_t file_size = sh ? sh->file_size : f->file_size;
+    uint64_t dso = sh ? sh->data_section_offset : f->data_section_offset;
+    if(!data_base) return NULL;
     uint64_t bytes = mt_tensor_bytes(ti);
     if(bytes == 0) return NULL;
-    if(f->data_section_offset > ((uint64_t)-1) - ti->offset) return NULL;
-    uint64_t abs = f->data_section_offset + ti->offset;
-    if(abs >= f->file_size || abs > ((uint64_t)-1) - bytes) return NULL;
-    if(abs + bytes > f->file_size) return NULL;
-    return f->data_base + ti->offset;
+    if(dso > ((uint64_t)-1) - ti->offset) return NULL;
+    uint64_t abs = dso + ti->offset;
+    if(abs >= file_size || abs > ((uint64_t)-1) - bytes) return NULL;
+    if(abs + bytes > file_size) return NULL;
+    return data_base + ti->offset;
+}
+
+int mt_gguf_tensor_pread_at(mt_gguf_file *f,const mt_gguf_tensor_info *ti,
+                            void *dst,size_t len,uint64_t tioff){
+    if(!f || !ti || !dst) return -1;
+    uint64_t bytes = mt_tensor_bytes(ti);
+    if(bytes == 0 || tioff > bytes || (uint64_t)len > bytes - tioff) return -1;
+    const mt_gguf_shard *sh = shard_of(f, ti);
+    uint64_t file_size = sh ? sh->file_size : f->file_size;
+    uint64_t dso = sh ? sh->data_section_offset : f->data_section_offset;
+    int fd = sh ? sh->fd : f->fd;
+    if(dso > ((uint64_t)-1) - ti->offset) return -1;
+    uint64_t abs = dso + ti->offset + tioff;
+    if(abs >= file_size || (uint64_t)len > file_size - abs) return -1;
+    ssize_t got = pread(fd, dst, len, (off_t)abs);
+    return got == (ssize_t)len ? 0 : -1;
 }
 
 int mt_gguf_tensor_pread(mt_gguf_file *f,const mt_gguf_tensor_info *ti,
                          void *dst,size_t len){
-    if(!f || !ti || !dst) return -1;
-    uint64_t bytes = mt_tensor_bytes(ti);
-    if(bytes == 0 || (uint64_t)len > bytes) return -1;
-    if(f->data_section_offset > ((uint64_t)-1) - ti->offset) return -1;
-    uint64_t abs = f->data_section_offset + ti->offset;
-    if(abs >= f->file_size || (uint64_t)len > f->file_size - abs) return -1;
-    ssize_t got = pread(f->fd, dst, len, (off_t)abs);
-    return got == (ssize_t)len ? 0 : -1;
+    return mt_gguf_tensor_pread_at(f, ti, dst, len, 0);
+}
+
+int mt_gguf_nshards(mt_gguf_file *f){ return f ? (f->nshards>1?f->nshards:1) : 1; }
+
+int mt_gguf_tensor_bounds(mt_gguf_file *f,const mt_gguf_tensor_info *ti,size_t need){
+    if(!f || !ti) return -1;
+    const mt_gguf_shard *sh = shard_of(f, ti);
+    uint64_t file_size = sh ? sh->file_size : f->file_size;
+    uint64_t dso = sh ? sh->data_section_offset : f->data_section_offset;
+    if(dso > ((uint64_t)-1) - ti->offset) return -1;
+    uint64_t abs = dso + ti->offset;
+    if(abs > file_size) return -1;
+    if((uint64_t)need > file_size - abs) return -1;
+    return 0;
 }
 
 mt_gguf_kv *mt_gguf_find_kv(mt_gguf_file *f,const char *key){
@@ -441,32 +630,36 @@ static void *pre_worker(void *p){
 }
 
 void mt_gguf_preload(mt_gguf_file *f){
-    if(!f || !f->use_mmap || !f->map_base || f->map_len == 0) return;
-    size_t total = f->map_len;
+    if(!f) return;
     g_preload_hit = 0; g_preload_pct = 0;
 
-    size_t hint = total > (64u<<20) ? (64u<<20) : total;
-    madvise((char*)f->map_base, hint, MADV_WILLNEED);
-
+    int nsh = (f->nshards>1 && f->shards) ? f->nshards : 1;
     int nth = 4;
     int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if(ncpu > 0 && ncpu < 8) nth = ncpu;
     if(nth < 1) nth = 1;
-
     pthread_t th[8];
     pre_arg arg[8];
-    size_t per = total / nth;
-    for(int i = 0; i < nth; i++){
-        arg[i].base  = (const char*)f->map_base;
-        arg[i].start = i * per;
-        arg[i].end   = (i == nth-1) ? total : (i+1)*per;
-        arg[i].step  = 4096;
 
-        if(pthread_create(&th[i], NULL, pre_worker, &arg[i]) != 0){
-            th[i] = 0;
-            pre_worker(&arg[i]);
+    for(int s=0;s<nsh;s++){
+        const uint8_t *base = (nsh>1) ? f->shards[s].map_base : f->map_base;
+        int use_mm = (nsh>1) ? f->shards[s].use_mmap : f->use_mmap;
+        size_t total = (nsh>1) ? f->shards[s].map_len : f->map_len;
+        if(!use_mm || !base || total==0) continue;
+        size_t hint = total > (64u<<20) ? (64u<<20) : total;
+        madvise((char*)base, hint, MADV_WILLNEED);
+        size_t per = total / nth;
+        for(int i = 0; i < nth; i++){
+            arg[i].base  = (const char*)base;
+            arg[i].start = i * per;
+            arg[i].end   = (i == nth-1) ? total : (i+1)*per;
+            arg[i].step  = 4096;
+            if(pthread_create(&th[i], NULL, pre_worker, &arg[i]) != 0){
+                th[i] = 0;
+                pre_worker(&arg[i]);
+            }
         }
+        for(int i = 0; i < nth; i++) if(th[i]) pthread_join(th[i], NULL);
     }
-    for(int i = 0; i < nth; i++) if(th[i]) pthread_join(th[i], NULL);
     g_preload_pct = 100;
 }

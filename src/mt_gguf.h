@@ -42,7 +42,19 @@ typedef struct {
     void     *q5r_cache;
     size_t    q5r_bytes;
     int       q5r_borrowed;
+
+    int       shard;
 } mt_gguf_tensor_info;
+
+typedef struct {
+    int                fd;
+    uint8_t           *map_base;
+    size_t             map_len;
+    int                use_mmap;
+    uint64_t           file_size;
+    uint64_t           data_section_offset;
+    const uint8_t     *data_base;
+} mt_gguf_shard;
 
 typedef struct {
     uint32_t           version;
@@ -66,6 +78,9 @@ typedef struct {
 
     uint32_t          *name_idx;
     uint32_t           name_idx_cap;
+
+    mt_gguf_shard     *shards;
+    int                nshards;
 } mt_gguf_file;
 
 mt_gguf_file *mt_gguf_open(const char *path, int prefer_mmap);
@@ -78,6 +93,10 @@ const uint8_t *mt_gguf_tensor_data(mt_gguf_file *f,
                                    const mt_gguf_tensor_info *ti);
 int  mt_gguf_tensor_pread(mt_gguf_file *f, const mt_gguf_tensor_info *ti,
                           void *dst, size_t len);
+int  mt_gguf_tensor_pread_at(mt_gguf_file *f, const mt_gguf_tensor_info *ti,
+                             void *dst, size_t len, uint64_t tioff);
+int  mt_gguf_nshards(mt_gguf_file *f);
+int  mt_gguf_tensor_bounds(mt_gguf_file *f, const mt_gguf_tensor_info *ti, size_t need);
 void mt_gguf_dump(mt_gguf_file *f);
 int  mt_gguf_validate_tensor_layout(mt_gguf_file *f);
 

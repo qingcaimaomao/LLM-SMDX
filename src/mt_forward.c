@@ -434,8 +434,7 @@ static int embed_row(mt_gguf_file *f, mt_gguf_tensor_info *te, int id, int n_emb
     const uint8_t *mm = mt_gguf_tensor_data(f,te);
     if(mm) memcpy(raw, mm + (size_t)id*row_bytes, row_bytes);
     else {
-        off_t abs_off = (off_t)(f->data_section_offset + te->offset + (uint64_t)id*row_bytes);
-        if(pread(f->fd, raw, row_bytes, abs_off) != (ssize_t)row_bytes){ free(raw); return -1; }
+        if(mt_gguf_tensor_pread_at(f, te, raw, row_bytes, (uint64_t)id*row_bytes) != 0){ free(raw); return -1; }
     }
     int rc = mt_dequantize_row(te->type, raw, out, n_embd);
     free(raw);
@@ -609,8 +608,7 @@ float *mt_forward_one(mt_gguf_file *f, const mt_cfg *cfg,
         int bn = end-start;
         if(te_mm) memcpy(raw_buf, te_mm + (size_t)start*row_bytes, (size_t)bn*row_bytes);
         else {
-            off_t off = (off_t)(f->data_section_offset + te->offset + (uint64_t)start*row_bytes);
-            if(pread(f->fd, raw_buf, (size_t)bn*row_bytes, off) != (ssize_t)((size_t)bn*row_bytes)) goto fail;
+            if(mt_gguf_tensor_pread_at(f, te, raw_buf, (size_t)bn*row_bytes, (uint64_t)start*row_bytes) != 0) goto fail;
         }
 
         if(mt_ref_matvec_quant(raw_buf, te->type, h, logits+start, bn, n_embd)!=0){
@@ -1505,11 +1503,7 @@ int mt_forward_set_rrffn(int on){
 static int mt_q4_cache_get(mt_gguf_file *f, mt_gguf_tensor_info *ti,
                            int rows, int cols, const void **out_w, unsigned *out_type);
 static int tensor_file_bounds(mt_gguf_file *f, mt_gguf_tensor_info *ti, size_t need){
-    if(!f || !ti) return -1;
-    uint64_t abs = f->data_section_offset + ti->offset;
-    if(abs > f->file_size) return -1;
-    if((uint64_t)need > f->file_size - abs) return -1;
-    return 0;
+    return mt_gguf_tensor_bounds(f, ti, need);
 }
 
 static int tensor_nbytes(mt_gguf_tensor_info *ti, size_t *out){
@@ -2293,9 +2287,7 @@ static float *mt_forward_step_core(mt_gguf_file *f, const mt_cfg *cfg,
                 int bn = en_-st_;
                 if(te_mm) memcpy(raw_buf, te_mm + (size_t)st_*rb_, (size_t)bn*rb_);
                 else {
-                    ssize_t _rr = pread(f->fd, raw_buf, (size_t)bn*rb_,
-                                        (off_t)(f->data_section_offset + te->offset + (uint64_t)st_*rb_));
-                    if(_rr != (ssize_t)((size_t)bn*rb_)){ free(te_batch); free(raw_buf); goto fail; }
+                    if(mt_gguf_tensor_pread_at(f, te, raw_buf, (size_t)bn*rb_, (uint64_t)st_*rb_) != 0){ free(te_batch); free(raw_buf); goto fail; }
                 }
                 if(mt_dequantize_row(te->type, raw_buf, te_batch, (int64_t)bn*n_embd)!=0){
                     free(te_batch); free(raw_buf); goto fail;
@@ -3231,7 +3223,7 @@ float *mt_forward_batch(mt_gguf_file *f, const mt_cfg *cfg,
             goto fail;
         }
         for(int r=0;r<vocab;r++){
-            if(pread(f->fd, row_buf, rb, (off_t)(f->data_section_offset + te->offset + (uint64_t)r*rb)) != (ssize_t)rb){
+            if(mt_gguf_tensor_pread_at(f, te, row_buf, rb, (uint64_t)r*rb) != 0){
                 fprintf(stderr,"[batch] embedding row %d pread failed\n", r);
                 free(row_buf); free(hn); free(logits);
                 goto fail;

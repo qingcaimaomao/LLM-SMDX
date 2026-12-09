@@ -573,6 +573,34 @@ static char *first_url(const char *text)
     return NULL;
 }
 
+static char **all_urls(const char *text, int *count)
+{
+    *count = 0;
+    if (!text) return NULL;
+    char **out = calloc(1024, sizeof(char *));
+    if (!out) return NULL;
+    const char *p = text;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        char line[2048];
+        if (n >= sizeof(line)) n = sizeof(line) - 1;
+        memcpy(line, p, n); line[n] = 0;
+        p = e ? e + 1 : p + n;
+        char *t = line;
+        while (*t == ' ' || *t == '\t' || *t == '\r') t++;
+        if (!*t || *t == '#' || *t == ';') continue;
+        if (!strncasecmp(t, "https://", 8) || !strncasecmp(t, "http://", 7)) {
+            char *x = t + strlen(t);
+            while (x > t && (x[-1] == '\r' || x[-1] == ' ' || x[-1] == '\t')) x--;
+            *x = 0;
+            if (*count < 1024) out[(*count)++] = strdup(t);
+        }
+    }
+    if (!*count) { free(out); return NULL; }
+    return out;
+}
+
 typedef struct { FILE *f; _Atomic long long *g; } Writer;
 
 static int w_cb(void *user, const char *buf, size_t n)
@@ -910,15 +938,23 @@ int main(int argc, char **argv)
     printf("[model] %s\n", pageUrl);
     char *page = fetch_text(pageUrl);
     if (!page) { fprintf(stderr, "[model] error: cannot fetch model page\n"); free(pageUrl); free(dir2); free(folder); free(key2); return 1; }
-    char *finalUrl = first_url(page);
-    if (!finalUrl) {
+    int nurls = 0;
+    char **urls = all_urls(page, &nurls);
+    if (!urls) {
         fprintf(stderr, "[model] error: no download url in page:\n%s\n", page);
         free(page); free(pageUrl); free(dir2); free(folder); free(key2); return 1;
     }
     free(page); free(pageUrl); free(dir2); free(folder); free(key2);
 
     printf("[model] threads=%d, output=%s/\n", threads, outdir);
-    int rc = download(finalUrl, outdir, threads);
-    free(finalUrl);
+    if (nurls > 1) printf("[model] %d parts (sharded model)\n", nurls);
+    int rc = 0;
+    for (int i = 0; i < nurls; i++) {
+        if (nurls > 1) printf("[model] --- part %d/%d ---\n", i + 1, nurls);
+        int r = download(urls[i], outdir, threads);
+        if (r) { rc = r; break; }
+    }
+    for (int i = 0; i < nurls; i++) free(urls[i]);
+    free(urls);
     return rc;
 }
