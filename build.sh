@@ -538,4 +538,25 @@ $CC $COMMON_OBJS $(obj_of src/mt_vision.c) $(obj_of src/mt_image.c) $(obj_of src
     -o build/llm-smdx-mm -lm -pthread -ldl $GPU_LIBS $RPA $EXPORT $IMG_LIBS $LDFLAGS \
     || die "failed to build llm-smdx-mm"
 
+MODEL_SSL_LIBS=""
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists openssl 2>/dev/null; then
+    MODEL_SSL_LIBS="$(pkg-config --libs openssl)"
+elif $CC -x c -o /dev/null - -lssl -lcrypto >/dev/null 2>&1 <<'EOF'
+#include <openssl/ssl.h>
+int main(void){ return SSL_CTX_new(TLS_client_method()) ? 0 : 1; }
+EOF
+then
+    MODEL_SSL_LIBS="-lssl -lcrypto"
+fi
+if [ -n "$MODEL_SSL_LIBS" ]; then
+    if $CC -O2 -std=gnu11 -Isrc src/mt_model.c -o build/llm-smdx-model \
+        $MODEL_SSL_LIBS -pthread $LDFLAGS >/dev/null 2>&1; then
+        echo ""
+    else
+        echo "  llm-smdx-model: build failed (openssl headers/libs)" >&2
+    fi
+else
+    echo "  llm-smdx-model: skipped (openssl not found)" >&2
+fi
+
 echo "${A}build OK${N}"
