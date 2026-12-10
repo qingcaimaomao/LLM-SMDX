@@ -869,7 +869,6 @@ int main(int argc, char **argv){
             continue;
         }
         const char *msg = pic_clean ? pic_clean : line;
-        if(n_pic > 0 && msg[0] == 0) msg = "描述这张图片。";
 
         if(mt_ep_notify_prompt(msg) != 0){
             printf("[ep] prompt cancelled\n");

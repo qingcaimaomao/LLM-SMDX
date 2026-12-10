@@ -107,12 +107,12 @@ HTTP 服务
 ./build/llm-smdx-mm model.gguf image.png
 ```
 
-交互式 CLI 直接写图片标记，可带问题，也可只发图片（默认问"描述这张图片。"）：
+交互式 CLI 直接写图片标记，可带问题，也可只发图片
 ```sh
 >>> [picture:/path/to.jpg] 这是什么
 >>> [picture:/path/to.jpg]
 ```
-模型不含视觉塔（mmproj）时输出 `<不支持图片输入>`。
+模型不含视觉塔(mmproj)时输出 `<不支持图片输入>`。
 
 ## 构建产物
 - `build/llm-smdx-cli`
@@ -140,8 +140,10 @@ HTTP 服务
 - 18.7 tok/s，其他多次落在 16 到 18
 - llama.cpp -t 4，Prompt 23.8 到 26.0 t/s，Gen 12.3 到 12.6 tok/s
 
-- x86_64 云主机clang SMDX / 70.29 tok/s
-- x86_64 llama.cpp / 70.40 tok/s
+X86 / AMD EPYC 9K65 192 / 4核 / 8GB内存
+## 64并发
+- x86_64 云主机clang SMDX / 199.6tok/s
+- x86_64 vLLM-CPU / 173.6 tok/s
 
 ## DX量化数据
 ## 一号机

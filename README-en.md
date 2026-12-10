@@ -9,13 +9,13 @@
 </p>
 
 <p align="center">
-  <i>This chicken tried to run a chicken-401B model inside its own brain, and ended up roasted 🍗</i><br>
+  <i>This chicken tried to run the chicken-401B model inside its own brain, and ended up cooked 🍗</i><br>
   <b>Compute specs:</b><br>
   Brain processor: chicken-KFC10<br>
   Brain clock: rice-eating frequency 5.0GHz<br>
   Memory: 200g chicken brain capacity<br>
   Cooling: passive air cooling<br>
-  <b>Failure reason:</b> the 401B model was too large, the brain overloaded, thermal runaway followed, and it finally became a delicious KFC Original Recipe chicken.
+  <b>Failure reason:</b> the 401B model was too large for the brain's compute, triggering thermal runaway, and it finally became a delicious KFC Original Recipe chicken.
 </p>
 
 [![sh](https://img.shields.io/badge/sh-4EAA25?style=flat-square&logo=gnubash&logoColor=white)](https://www.gnu.org/software/bash/)
@@ -26,7 +26,7 @@
 [![GCC](https://img.shields.io/badge/GCC-388D3F?style=for-the-badge&logo=gnu&logoColor=white)](https://gcc.gnu.org/)
 [![Clang](https://img.shields.io/badge/Clang-262D3A?style=for-the-badge&logo=llvm&logoColor=white)](https://clang.llvm.org/)
 [![Android](https://img.shields.io/badge/Android-34A853?style=for-the-badge&logo=android&logoColor=white)](https://www.android.com/)
-[![Termux](https://img.shields.io/badge/Termux-000000?style=for-the-badge&logo=termux&logoColor=white)](https://termux.com/)
+[![Termux](https://img.shields.io/badge/Termux-000000?style=for-the-badge&logo=terminal&logoColor=white)](https://termux.com/)
 [![GGUF](https://img.shields.io/badge/GGUF-gray?style=for-the-badge)](https://github.com/ggerganov/ggml)
 
 <p align="center">
@@ -40,8 +40,8 @@ Chinese documentation: [README.md](README.md) / English documentation: this file
 ## Overview
 
 LLM-SMDX is an engineering-oriented local inference runtime.
-No Python.
-No PyTorch.
+No Python dependency.
+No PyTorch dependency.
 It compiles into a set of command-line tools.
 Supports GGUF and .mtmd.
 Includes a BPE tokenizer.
@@ -49,7 +49,7 @@ Includes a KV cache.
 Includes quantized weights.
 Includes an OpenAI-compatible HTTP API.
 Includes a multimodal image input path.
-Supports a Vulkan 1.1 backend.
+Supports the Vulkan 1.1 backend.
 
 ## Advantages
 
@@ -94,7 +94,7 @@ Interactive CLI:
 
 Single continuation:
 ```sh
-./build/llm-smdx-completion -m model.gguf -p "Hello" -n 64
+./build/llm-smdx-completion -m model.gguf -p "你好" -n 64
 ```
 
 HTTP server:
@@ -107,7 +107,7 @@ Multimodal input:
 ./build/llm-smdx-mm model.gguf image.png
 ```
 
-The interactive CLI accepts picture markers, with a question or on their own (the default question is "描述这张图片。"):
+The interactive CLI accepts picture markers directly, with or without a question. With no question, only the image is sent, without extra text:
 ```sh
 >>> [picture:/path/to.jpg] what is this
 >>> [picture:/path/to.jpg]
@@ -135,30 +135,32 @@ Test conditions:
 - Temperature: 0
 
 Mobile ARM64, 8-core homogeneous A53/A55, P60 processor, no dotprod, no i8mm:
-- 30.7 tok/s peak, -Rr 4bit -Rrffn 4bit
-- 23.7 tok/s with only -Rr 4bit, 4bit record
-- 18.7 tok/s, other runs ranged from 16 to 18
-- llama.cpp -t 4: Prompt 23.8 to 26.0 t/s, Gen 12.3 to 12.6 tok/s
+- 30.7 tok/s peak, with `-Rr 4bit -Rrffn 4bit`
+- 23.7 tok/s with only `-Rr 4bit` enabled; 4-bit record
+- 18.7 tok/s; other runs fell between 16 and 18
+- llama.cpp `-t 4`: Prompt 23.8 to 26.0 t/s, Gen 12.3 to 12.6 tok/s
 
-- x86_64 cloud host, clang, SMDX / 70.29 tok/s
-- x86_64 llama.cpp / 70.40 tok/s
+x86 / AMD EPYC 9K65 192 / 4 cores / 8 GB RAM
+## Concurrency 64
+- x86_64 cloud host, clang, SMDX: 199.6 tok/s
+- x86_64 vLLM-CPU: 173.6 tok/s
 
 ## DX quantization data
 ## Machine 1
-- Server: X86 / Xeon Platinum 8582C / 2vCPU / 4G RAM
+- Server: x86 / Xeon Platinum 8582C / 2vCPU / 4G RAM
 - Q4KM: 45.0 tok/s
 - dx4_2: 63.3 tok/s
 - Output: normal; no major difference between dx4_2 and regular Q4KM
 - Model: qwen-q4km
 ## Machine 2
-- Server: X86 / Xeon Platinum 8457C / 2vCPU / 4G RAM
+- Server: x86 / Xeon Platinum 8457C / 2vCPU / 4G RAM
 - dx4_2 disk file size: 276.8 MB
 - Q4KM disk file size: 379.4 MB
 - dx4_2 result: 27.96 tok/s
 - Q4KM result: 24.89 tok/s
 - Output: normal; no major difference between dx4_2 and regular Q4KM
 - Model: qwen-q4km
-- Note: dx gets stronger on larger servers; it is relatively weaker on small machines but can still beat Q4
+- Note: DX gets stronger on larger servers; it is relatively weaker on small machines but can still beat Q4
 - dx4_2 is a mixed format, 4bit + 2bit, but the output impact is minimal and it achieves higher speed
 
 <p align="center">

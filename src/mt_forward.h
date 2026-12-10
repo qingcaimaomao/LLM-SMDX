@@ -47,6 +47,12 @@ float *mt_forward_step_gpt2(mt_gguf_file *f, const mt_cfg *cfg,
 float *mt_forward_batch(mt_gguf_file *f, const mt_cfg *cfg,
                         mt_kv_cache *kvc, const int *tokens, int n,
                         int start_pos);
+int mt_forward_decode_batch(mt_gguf_file *f, const mt_cfg *cfg,
+                            mt_kv_cache **kvcs, const int *tokens,
+                            const int *positions, int n, float *logits_out);
+int mt_forward_prefill_multi(mt_gguf_file *f, const mt_cfg *cfg,
+                             mt_kv_cache **kvcs, int *const *ids, const int *lens,
+                             int n_seq, float *logits_out);
 void mt_forward_deq_cache_clear(void);
 void mt_forward_prerepack(mt_gguf_file *f);
 int  mt_forward_set_q5r_mode(int m);

@@ -12,6 +12,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <pthread.h>
 
@@ -38,6 +39,7 @@ static float g_def_topp = 0.9f;
 static int *g_cache_ids = NULL;   /* g_ctx entries, allocated in main() */
 static int  g_cache_n = 0;
 static const char *g_sys = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+static const char *g_served_name = "LLM-SMDX";
 
 static long now_ms(void){
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -68,6 +70,11 @@ static void json_escape(const char *s, char *out, int cap){
 
 static pthread_mutex_t g_gen_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int    g_busy = 0;
+
+static int       g_queued = 0;
+static int       g_serving = 0;
+static int       g_served = 0;
+static long long g_wait_ms_total = 0;
 
 static int  utf8_cut(const char *b, int n);
 static int  send_chunk(int fd, const char *data, int len);
@@ -253,13 +260,13 @@ static int sse_text(int fd, int is_chat, const char *s, int n){
         if(is_chat)
             el = snprintf(ev, sizeof ev,
                 "data: {\"id\":\"chatcmpl-mt\",\"object\":\"chat.completion.chunk\","
-                "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
-                "\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n", esc);
+                "\"model\":\"%s\",\"choices\":[{\"index\":0,"
+                "\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n", g_served_name, esc);
         else
             el = snprintf(ev, sizeof ev,
                 "data: {\"id\":\"cmpl-mt\",\"object\":\"text_completion\","
-                "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
-                "\"text\":\"%s\",\"finish_reason\":null}]}\n\n", esc);
+                "\"model\":\"%s\",\"choices\":[{\"index\":0,"
+                "\"text\":\"%s\",\"finish_reason\":null}]}\n\n", g_served_name, esc);
         if(el <= 0 || el >= (int)sizeof ev) el = (int)sizeof ev - 1;
         if(send_chunk(fd, ev, el) != 0) return -1;
         off += cut;
@@ -277,11 +284,218 @@ static void send_sse_error(int fd, const char *msg){
     send_all(fd, "0\r\n\r\n", 5);   /* terminate the chunked body */
 }
 
+#define BE_MAX 32
+
+typedef struct be_job {
+    int kind;
+    mt_kv_cache *kvc;
+    int token, pos;
+    int *ids; int n_ids;
+    float *out;
+    int done, rc;
+    pthread_cond_t cv;
+    struct be_job *next;
+} be_job;
+
+static pthread_mutex_t be_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  be_go  = PTHREAD_COND_INITIALIZER;
+static be_job *be_head = NULL, *be_tail = NULL;
+static float *be_logits = NULL;
+static int be_max = BE_MAX;
+static int be_n = 0;
+static int g_kv_type = MT_KV_F16;
+static pthread_mutex_t g_kernel_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_slot_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_slot_cv  = PTHREAD_COND_INITIALIZER;
+static int g_active_gen = 0;
+
+static void *be_thread(void *arg){
+    (void)arg;
+    for(;;){
+        pthread_mutex_lock(&be_mtx);
+        while(!be_head) pthread_cond_wait(&be_go, &be_mtx);
+        if(be_n < 6){
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 2500000;
+            if(ts.tv_nsec >= 1000000000){ ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&be_go, &be_mtx, &ts);
+        }
+        be_job *pf[16], *dc[BE_MAX];
+        int npf = 0, ndc = 0, T = 0;
+        be_job **pp = &be_head;
+        while(*pp){
+            be_job *jb = *pp;
+            if(jb->kind == 1 && npf < 16 && T + jb->n_ids <= 4096){
+                pf[npf++] = jb; T += jb->n_ids; *pp = jb->next;
+            } else if(jb->kind == 0 && ndc < be_max){
+                dc[ndc++] = jb; *pp = jb->next;
+            } else if(npf == 0 && ndc == 0){
+                if(jb->kind == 1){ pf[npf++] = jb; T += jb->n_ids; *pp = jb->next; }
+                else { dc[ndc++] = jb; *pp = jb->next; }
+            } else {
+                pp = &jb->next;
+            }
+        }
+        if(!be_head) be_tail = NULL;
+        else {
+            be_job *t = be_head;
+            while(t->next) t = t->next;
+            be_tail = t;
+        }
+        be_n -= (npf + ndc);
+        pthread_mutex_unlock(&be_mtx);
+
+        if(npf > 0){
+            mt_kv_cache *ks[16];
+            int *ids[16]; int lens[16];
+            for(int i = 0; i < npf; i++){ ks[i] = pf[i]->kvc; ids[i] = pf[i]->ids; lens[i] = pf[i]->n_ids; }
+            int rc;
+            pthread_mutex_lock(&g_kernel_lock);
+            if(npf == 1){
+                float *lg = mt_forward_batch(g_f, &g_cfg, ks[0], ids[0], lens[0], 0);
+                if(lg){ memcpy(be_logits, lg, (size_t)g_cfg.vocab_size * sizeof(float)); free(lg); rc = 0; }
+                else rc = -1;
+            } else {
+                rc = mt_forward_prefill_multi(g_f, &g_cfg, ks, ids, lens, npf, be_logits);
+            }
+            pthread_mutex_unlock(&g_kernel_lock);
+            pthread_mutex_lock(&be_mtx);
+            for(int i = 0; i < npf; i++){
+                if(rc == 0)
+                    memcpy(pf[i]->out, be_logits + (size_t)i * g_cfg.vocab_size,
+                           (size_t)g_cfg.vocab_size * sizeof(float));
+                pf[i]->rc = rc;
+                pf[i]->done = 1;
+                pthread_cond_signal(&pf[i]->cv);
+            }
+            pthread_mutex_unlock(&be_mtx);
+        }
+
+        if(ndc > 0){
+            mt_kv_cache *ks[BE_MAX];
+            int toks[BE_MAX], poss[BE_MAX];
+            for(int i = 0; i < ndc; i++){ ks[i] = dc[i]->kvc; toks[i] = dc[i]->token; poss[i] = dc[i]->pos; }
+            int rc;
+            pthread_mutex_lock(&g_kernel_lock);
+            rc = mt_forward_decode_batch(g_f, &g_cfg, ks, toks, poss, ndc, be_logits);
+            pthread_mutex_unlock(&g_kernel_lock);
+            pthread_mutex_lock(&be_mtx);
+            for(int i = 0; i < ndc; i++){
+                if(rc == 0)
+                    memcpy(dc[i]->out, be_logits + (size_t)i * g_cfg.vocab_size,
+                           (size_t)g_cfg.vocab_size * sizeof(float));
+                dc[i]->rc = rc;
+                dc[i]->done = 1;
+                pthread_cond_signal(&dc[i]->cv);
+            }
+            pthread_mutex_unlock(&be_mtx);
+        }
+    }
+    return NULL;
+}
+
+static int gen_batch_step(mt_kv_cache *kvc, int token, int pos, float *out){
+    be_job jb;
+    jb.kind = 0; jb.kvc = kvc; jb.token = token; jb.pos = pos;
+    jb.ids = NULL; jb.n_ids = 0; jb.out = out;
+    jb.done = 0; jb.rc = -1; jb.next = NULL;
+    pthread_cond_init(&jb.cv, NULL);
+    pthread_mutex_lock(&be_mtx);
+    if(be_tail) be_tail->next = &jb; else be_head = &jb;
+    be_tail = &jb;
+    be_n++;
+    pthread_cond_signal(&be_go);
+    while(!jb.done) pthread_cond_wait(&jb.cv, &be_mtx);
+    pthread_mutex_unlock(&be_mtx);
+    pthread_cond_destroy(&jb.cv);
+    return jb.rc;
+}
+
+static int gen_batch_prefill(mt_kv_cache *kvc, int *ids, int n_ids, float *out){
+    be_job jb;
+    jb.kind = 1; jb.kvc = kvc; jb.token = 0; jb.pos = 0;
+    jb.ids = ids; jb.n_ids = n_ids; jb.out = out;
+    jb.done = 0; jb.rc = -1; jb.next = NULL;
+    pthread_cond_init(&jb.cv, NULL);
+    pthread_mutex_lock(&be_mtx);
+    if(be_tail) be_tail->next = &jb; else be_head = &jb;
+    be_tail = &jb;
+    be_n++;
+    pthread_cond_signal(&be_go);
+    while(!jb.done) pthread_cond_wait(&jb.cv, &be_mtx);
+    pthread_mutex_unlock(&be_mtx);
+    pthread_cond_destroy(&jb.cv);
+    return jb.rc;
+}
+
+static void gen_slot_acquire(void){
+    pthread_mutex_lock(&g_slot_mtx);
+    while(g_active_gen >= be_max) pthread_cond_wait(&g_slot_cv, &g_slot_mtx);
+    g_active_gen++;
+    pthread_mutex_unlock(&g_slot_mtx);
+}
+
+static void gen_slot_release(void){
+    pthread_mutex_lock(&g_slot_mtx);
+    g_active_gen--;
+    pthread_cond_signal(&g_slot_cv);
+    pthread_mutex_unlock(&g_slot_mtx);
+}
+
+static mt_kv_cache *kvc_pool[BE_MAX];
+static pthread_mutex_t kvc_pool_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static mt_kv_cache *make_kvc(void){
+    mt_kv_cache *k = mt_kv_create_typed_map(g_cfg.n_layers, g_ctx, g_cfg.kv_dim,
+                                            g_kv_type, g_cfg.is_recr);
+    if(!k) return NULL;
+    if(g_cfg.is_hybrid){
+        int hk = g_cfg.ssm_d_state, nk = g_cfg.ssm_n_group;
+        int nv = g_cfg.ssm_dt_rank, hv = (nv > 0) ? g_cfg.ssm_d_inner / nv : hk;
+        int conv_dim = hk * nk * 2 + hv * nv;
+        if(mt_kv_init_gdn(k, g_cfg.ssm_d_conv, conv_dim, nv, hv, hk) != 0){
+            mt_kv_free(k); return NULL;
+        }
+    }
+    return k;
+}
+
+static mt_kv_cache *kvc_acquire(void){
+    pthread_mutex_lock(&kvc_pool_mtx);
+    for(int i = 0; i < BE_MAX; i++){
+        if(kvc_pool[i]){
+            mt_kv_cache *k = kvc_pool[i];
+            kvc_pool[i] = NULL;
+            pthread_mutex_unlock(&kvc_pool_mtx);
+            k->n_used = 0;
+            return k;
+        }
+    }
+    pthread_mutex_unlock(&kvc_pool_mtx);
+    return make_kvc();
+}
+
+static void kvc_release(mt_kv_cache *k){
+    if(!k) return;
+    k->n_used = 0;
+    pthread_mutex_lock(&kvc_pool_mtx);
+    for(int i = 0; i < BE_MAX; i++){
+        if(!kvc_pool[i]){
+            kvc_pool[i] = k;
+            pthread_mutex_unlock(&kvc_pool_mtx);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&kvc_pool_mtx);
+    mt_kv_free(k);
+}
+
 /* Returns generated token count; finish=0 stop, 1 length, -1..-3 errors. */
 static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, int max_tokens,
                            int *prompt_n, int *finish, int sfd, mt_sampler *samp,
                            const char *const *stops, int n_stops, int *client_gone,
-                           int *truncated_out){
+                           int *truncated_out, mt_kv_cache *kvc){
     mt_ids ids = {NULL, 0};
     int pr = prompt_ids(j, &ids);
     if(pr != 0){
@@ -312,39 +526,19 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
     if(truncated_out) *truncated_out = trunc;
 
     int common = 0;
-    while(common < n && common < g_cache_n && iv[common] == g_cache_ids[common]) common++;
-    if(common > g_ctx - 2) common = g_ctx - 2;
-    if(common >= n) common = n - 1;
-    if(common < 0) common = 0;
 
-    int pos = common;
-    float *logits = NULL;
-    int pb = 8;
-    for(int i = common; i < n; ){
-        int bn = n - i;
-        if(bn > pb) bn = pb;
-        if(pos + bn >= g_ctx - 2) bn = g_ctx - 2 - pos;
-        if(bn <= 0) break;
-        if(logits) free(logits);
-        logits = mt_forward_batch(g_f, &g_cfg, g_kv, iv + i, bn, pos);
-        if(logits) pb = 32;
-        if(!logits){ free(iv); return -1; }
-        pos += bn;
-        i += bn;
-    }
-    if(!logits){
-        fprintf(stderr, "[http] prefill produced no logits (prompt=%d ctx=%d)\n", n, g_ctx);
-        free(iv);
-        return -1;
-    }
+    int pos = n;
+    float *lgb = (float*)malloc((size_t)g_cfg.vocab_size * sizeof(float));
+    if(!lgb){ free(iv); return -1; }
+    if(gen_batch_prefill(kvc, iv, n, lgb) != 0){ free(lgb); free(iv); return -1; }
 
     int eos = g_cfg.info.eos_id;
     int *gen = (int*)malloc((size_t)max_tokens * sizeof(int));
-    if(!gen){ free(iv); free(logits); return -1; }
+    if(!gen){ free(lgb); free(iv); return -1; }
 
     size_t tcap = 4096, tlen = 0, sent = 0;
     char *txt = (char*)malloc(tcap);
-    if(!txt){ free(gen); free(iv); free(logits); return -1; }
+    if(!txt){ free(gen); free(lgb); free(iv); return -1; }
     txt[0] = 0;
 
     long t0 = now_ms();
@@ -352,7 +546,7 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
     int gn = 0, stop_hit = 0, gone = 0;
     for(int k = 0; k < max_tokens; k++){
         if(pos >= g_ctx - 1) break;
-        int tok = mt_sample(logits, g_cfg.vocab_size, samp);
+        int tok = mt_sample(lgb, g_cfg.vocab_size, samp);
         if(tok < 0){ why = 0; break; }
         if(tok == eos){ why = 0; break; }
         gen[gn++] = tok;
@@ -398,9 +592,7 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
         if(gone) break;
         if(stop_hit) break;
 
-        if(logits) free(logits);
-        logits = mt_forward_step(g_f, &g_cfg, g_kv, tok, pos);
-        if(!logits) break;
+        if(gen_batch_step(kvc, tok, pos, lgb) != 0) break;
         pos++;
         if(k == max_tokens - 1) why = 1;
     }
@@ -428,21 +620,13 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
 
     if(prompt_n) *prompt_n = n;
 
-    if(!gone){
-        memcpy(g_cache_ids, iv, (size_t)n * sizeof(int));
-        g_cache_n = n;
-        for(int i = 0; i < gn && n + i < g_ctx - 1; i++){
-            g_cache_ids[n + i] = gen[i];
-            g_cache_n = n + i + 1;
-        }
-    }
     fprintf(stderr, "[http] prompt=%d (cached %d) gen=%d%s%s  %.0fms  %.2f tok/s\n",
             n, common, gn, trunc ? " [truncated]" : "", gone ? " [client-gone]" : "",
             (double)(t1-t0), gn > 0 ? gn*1000.0/(double)(t1-t0) : 0.0);
 
     free(txt);
     free(gen);
-    free(logits);
+    free(lgb);
     free(iv);
     return gn;
 }
@@ -477,11 +661,17 @@ static int utf8_cut(const char *b, int n){
 static int send_chunk(int fd, const char *data, int len){
     if(len <= 0) return 0;
     char sz[32];
-    snprintf(sz, sizeof sz, "%x\r\n", (unsigned)len);
-    if(send_all(fd, sz, (int)strlen(sz)) != 0) return -1;
+    int sn = snprintf(sz, sizeof sz, "%x\r\n", (unsigned)len);
+    char buf[4096];
+    if(sn > 0 && sn + len + 2 <= (int)sizeof buf){
+        memcpy(buf, sz, (size_t)sn);
+        memcpy(buf + sn, data, (size_t)len);
+        buf[sn + len] = '\r'; buf[sn + len + 1] = '\n';
+        return send_all(fd, buf, sn + len + 2);
+    }
+    if(send_all(fd, sz, sn) != 0) return -1;
     if(send_all(fd, data, len) != 0) return -1;
-    if(send_all(fd, "\r\n", 2) != 0) return -1;
-    return 0;
+    return send_all(fd, "\r\n", 2);
 }
 
 /* 我不能处理你的AI模型，因为我是个茶壶 */
@@ -646,15 +836,22 @@ static int handle_one(int fd){
     if(!strcmp(method, "GET")){
         if(!strcmp(path, "/health") || !strcmp(path, "/")){
             char body[512];
+            long long wt = __atomic_load_n(&g_wait_ms_total, __ATOMIC_RELAXED);
+            int qd = __atomic_load_n(&g_queued, __ATOMIC_RELAXED);
+            int sv = __atomic_load_n(&g_serving, __ATOMIC_RELAXED);
+            int sd = __atomic_load_n(&g_served, __ATOMIC_RELAXED);
             snprintf(body, sizeof body,
-                     "{\"status\":\"ok\",\"model\":\"%s\",\"ctx\":%d,\"engine\":\"LLM-SMDX\",\"busy\":%s}",
-                     "LLM-SMDX", g_ctx, g_busy ? "true" : "false");
+                     "{\"status\":\"ok\",\"model\":\"%s\",\"ctx\":%d,\"engine\":\"LLM-SMDX\","
+                     "\"busy\":%s,\"queued\":%d,\"serving\":%d,\"served\":%d,\"avg_wait_ms\":%.1f}",
+                     g_served_name, g_ctx, g_busy ? "true" : "false", qd, sv, sd,
+                     sd > 0 ? (double)wt / (double)sd : 0.0);
             respond(fd, 200, "application/json", body);
         } else if(!strcmp(path, "/v1/models")){
             if(!http_authorized(req, hdr_end, query)){ send_error(fd, 401, "unauthorized"); free(req); return 0; }
             char body[512];
             snprintf(body, sizeof body,
-                     "{\"object\":\"list\",\"data\":[{\"id\":\"LLM-SMDX\",\"object\":\"model\",\"owned_by\":\"local\"}]}");
+                     "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":\"local\"}]}",
+                     g_served_name);
             respond(fd, 200, "application/json", body);
         } else respond(fd, 404, "application/json", "{\"error\":{\"message\":\"not found\"}}");
         free(req); return 0;
@@ -672,6 +869,13 @@ static int handle_one(int fd){
     char jerr[128];
     mt_json_value *j = mt_json_parse(body, jerr, sizeof jerr);
     if(!j){ send_error(fd, 400, "invalid JSON"); free(req); return 0; }
+
+    { const char *rm = mt_json_get_string(j, "model");
+      if(rm && rm[0] && strcmp(rm, g_served_name) != 0){
+          char eb[256];
+          snprintf(eb, sizeof eb, "model '%s' not found; this server serves '%s'", rm, g_served_name);
+          mt_json_free(j); free(req); send_error(fd, 404, eb); return 0;
+      } }
 
     int req_max = g_max_tokens;
     int v = 0, ir = mt_json_get_int(j, "max_tokens", &v);
@@ -728,6 +932,7 @@ static int handle_one(int fd){
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream\r\n"
             "Cache-Control: no-cache\r\n"
+            "X-Accel-Buffering: no\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Transfer-Encoding: chunked\r\n"
             "Connection: close\r\n\r\n";
@@ -741,14 +946,12 @@ static int handle_one(int fd){
     long t0 = now_ms();
     int pn = 0, why = 0, gone = 0, trunc = 0;
     g_busy = 1;
-    if(gen_lock_acquire() != 0){
-        g_busy = 0;
-        send_busy(fd, sfd > 0);
-        mt_json_free(j);
-        free(req);
-        free(out);
-        return 0;
-    }
+    __atomic_add_fetch(&g_queued, 1, __ATOMIC_RELAXED);
+    gen_slot_acquire();
+    long tq = now_ms();
+    __atomic_sub_fetch(&g_queued, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_serving, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_wait_ms_total, (tq > t0 ? tq - t0 : 0), __ATOMIC_RELAXED);
 
     { const char *rr = mt_json_get_string(j, "Rr");
       if(rr && rr[0]){
@@ -756,13 +959,18 @@ static int handle_one(int fd){
           if(!strcmp(rr, "4bit") || !strcmp(rr, "4")) m = 3;
           else if(!strcmp(rr, "5bit") || !strcmp(rr, "5")) m = 2;
           if(m < 0){
-              pthread_mutex_unlock(&g_gen_lock);
+              gen_slot_release();
+              __atomic_sub_fetch(&g_serving, 1, __ATOMIC_RELAXED);
               g_busy = 0;
               mt_json_free(j); free(req); free(out);
               send_error(fd, 400, "Rr must be \"4bit\" or \"5bit\"");
               return 0;
           }
-          mt_forward_set_q5r_mode(m);
+          if(g_active_gen <= 1){
+              pthread_mutex_lock(&g_kernel_lock);
+              mt_forward_set_q5r_mode(m);
+              pthread_mutex_unlock(&g_kernel_lock);
+          }
       } }
 
     { const char *rf = mt_json_get_string(j, "Rrffn");
@@ -771,17 +979,31 @@ static int handle_one(int fd){
           if(!strcmp(rf, "4bit") || !strcmp(rf, "4")) on = 1;
           else if(!strcmp(rf, "5bit") || !strcmp(rf, "5")) on = 0;
           if(on < 0){
-              pthread_mutex_unlock(&g_gen_lock);
+              gen_slot_release();
+              __atomic_sub_fetch(&g_serving, 1, __ATOMIC_RELAXED);
               g_busy = 0;
               mt_json_free(j); free(req); free(out);
               send_error(fd, 400, "Rrffn must be \"4bit\" or \"5bit\"");
               return 0;
           }
-          mt_forward_set_rrffn(on);
+          if(g_active_gen <= 1){
+              pthread_mutex_lock(&g_kernel_lock);
+              mt_forward_set_rrffn(on);
+              pthread_mutex_unlock(&g_kernel_lock);
+          }
       } }
-    int gn = gen_from_prompt(j, is_chat, out, 1 << 16, req_max, &pn, &why, sfd, &samp,
-                             stopv, nstop, &gone, &trunc);
-    pthread_mutex_unlock(&g_gen_lock);
+    mt_kv_cache *kvc = kvc_acquire();
+    int gn;
+    if(!kvc){
+        gn = -1;
+    } else {
+        gn = gen_from_prompt(j, is_chat, out, 1 << 16, req_max, &pn, &why, sfd, &samp,
+                             stopv, nstop, &gone, &trunc, kvc);
+        kvc_release(kvc);
+    }
+    gen_slot_release();
+    __atomic_sub_fetch(&g_serving, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_served, 1, __ATOMIC_RELAXED);
     g_busy = 0;
     long t1 = now_ms();
     mt_json_free(j);
@@ -804,20 +1026,20 @@ static int handle_one(int fd){
     if(is_chat)
         snprintf(resp, 1 << 18,
              "{\"id\":\"chatcmpl-mt\",\"object\":\"chat.completion\",\"created\":%ld,"
-             "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,"
+             "\"model\":\"%s\",\"choices\":[{\"index\":0,"
              "\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},"
              "\"finish_reason\":\"%s\"}],"
              "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}%s}",
-             (long)time(NULL), esc, why ? "length" : "stop",
+             (long)time(NULL), g_served_name, esc, why ? "length" : "stop",
              pn, gn > 0 ? gn : 0, pn + (gn > 0 ? gn : 0),
              trunc ? ",\"mt_prompt_truncated\":true" : "");
     else
         snprintf(resp, 1 << 18,
              "{\"id\":\"cmpl-mt\",\"object\":\"text_completion\",\"created\":%ld,"
-             "\"model\":\"LLM-SMDX\",\"choices\":[{\"index\":0,\"text\":\"%s\","
+             "\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"%s\","
              "\"finish_reason\":\"%s\"}],"
              "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}%s}",
-             (long)time(NULL), esc, why ? "length" : "stop",
+             (long)time(NULL), g_served_name, esc, why ? "length" : "stop",
              pn, gn > 0 ? gn : 0, pn + (gn > 0 ? gn : 0),
              trunc ? ",\"mt_prompt_truncated\":true" : "");
     if(sfd > 0){
@@ -857,6 +1079,7 @@ int main(int argc, char **argv){
 
     for(int i = 1; i < argc; i++){
         if(!strcmp(argv[i], "-m") && i+1 < argc) model = argv[++i];
+        else if(!strcmp(argv[i], "-model") && i+1 < argc) g_served_name = argv[++i];
         else if(!strcmp(argv[i], "-host") && i+1 < argc) host = argv[++i];
         else if(!strcmp(argv[i], "-port") && i+1 < argc){
             char *ep = NULL; errno = 0;
@@ -930,6 +1153,7 @@ int main(int argc, char **argv){
                    "  \033[32mllm-smdx-http -m model.gguf [options]\033[0m\n"
                    "\n\033[1;35mOPTIONS\033[0m\n"
                    "  \033[1;33m-m\033[0m <path>        model file (.gguf)                 \033[2m[required]\033[0m\n"
+                   "  \033[1;33m-model\033[0m <name>     served model name (API \"model\" field) \033[2m[default LLM-SMDX]\033[0m\n"
                    "  \033[1;33m-host\033[0m <addr>     bind address (IPv4)                \033[2m[default 127.0.0.1]\033[0m\n"
                    "  \033[1;33m-port\033[0m <N>       listen port                        \033[2m[default 10250]\033[0m\n"
                    "  \033[1;33m-ctx\033[0m <N>        context window, tokens             \033[2m[default 2048; max 65536]\033[0m\n"
@@ -979,8 +1203,14 @@ int main(int argc, char **argv){
     g_cfg.tok_im_start = mt_bpe_find_special(g_bpe, "<|im_start|>");
     g_cfg.tok_im_end   = mt_bpe_find_special(g_bpe, "<|im_end|>");
 
-    if(threads > 0) mt_ref_set_threads(threads);
+    if(threads <= 0){
+        long nc = sysconf(_SC_NPROCESSORS_ONLN);
+        threads = (nc > 0 ? (int)nc : 4) * 2;
+        if(threads < 4) threads = 4;
+    }
+    mt_ref_set_threads(threads);
 
+    g_kv_type = kv_type;
     g_kv = mt_kv_create_typed_map(g_cfg.n_layers, g_ctx, g_cfg.kv_dim, kv_type,
                                   g_cfg.is_recr);
     if(!g_kv){ fprintf(stderr, "kv alloc failed (ctx=%d)\n", g_ctx); return 1; }
@@ -995,6 +1225,14 @@ int main(int argc, char **argv){
 
     g_cache_ids = (int*)malloc((size_t)g_ctx * sizeof(int));
     if(!g_cache_ids){ fprintf(stderr, "cache alloc failed (ctx=%d)\n", g_ctx); return 1; }
+
+    be_logits = (float*)malloc((size_t)be_max * g_cfg.vocab_size * sizeof(float));
+    if(!be_logits){ fprintf(stderr, "batch logits alloc failed (vocab=%d)\n", g_cfg.vocab_size); return 1; }
+    { pthread_t th;
+      if(pthread_create(&th, NULL, be_thread, NULL) != 0){
+          fprintf(stderr, "batch engine thread start failed\n"); return 1;
+      }
+      pthread_detach(th); }
 
     mt_sampler_init(&g_s);
     g_s.temperature = g_def_temp;
@@ -1033,12 +1271,17 @@ int main(int argc, char **argv){
             kv_type==MT_KV_F32?"f32":(kv_type==MT_KV_Q8_0?"q8_0":"f16"), g_max_tokens,
             (g_api_key && g_api_key[0]) ? "  auth=on" : "  auth=off");
 
+
     while(1){
         int fd = accept(srv, NULL, NULL);
         if(fd < 0){ if(errno == EINTR) continue; if(errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
+        { int nd = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd); }
+        { struct timeval z = {0, 0};
+          setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &z, sizeof z);
+          setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &z, sizeof z); }
 
         pthread_mutex_lock(&g_conn_lock);
-        int full = (g_conns >= 32);
+        int full = (g_conns >= 64);
         if(!full) g_conns++;
         pthread_mutex_unlock(&g_conn_lock);
         if(full){
