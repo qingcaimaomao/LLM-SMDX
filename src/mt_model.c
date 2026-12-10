@@ -501,10 +501,13 @@ static const char *alias_lookup(Alias *a, int n, const char *key)
     return NULL;
 }
 
-static int print_name_list(const char *text)
+static int print_name_list(const char *text, int page, int *total_out)
 {
-    int n = 0;
+    int n = 0, shown = 0;
+    if (total_out) *total_out = 0;
     if (!text) return 0;
+    int start = (page - 1) * 20;
+    int end = start + 20;
     const char *p = text;
     while (*p) {
         const char *e = strchr(p, '\n');
@@ -519,10 +522,11 @@ static int print_name_list(const char *text)
         while (te > t && (te[-1] == '\r' || te[-1] == ' ' || te[-1] == '\t')) te--;
         *te = 0;
         if (!*t || *t == '#' || *t == ';') continue;
-        printf("  %s\n", t);
+        if (n >= start && n < end) { printf("  %s\n", t); shown++; }
         n++;
     }
-    return n;
+    if (total_out) *total_out = n;
+    return shown;
 }
 
 static char *join_base(const char *base, const char *rel)
@@ -812,15 +816,16 @@ static int download(const char *url, const char *outdir, int threads)
 static void usage(const char *prog)
 {
     printf("Usage: %s [-t N] [-k] [-o DIR] -m MODEL\n", prog);
-    printf("       %s -list\n", prog);
+    printf("       %s -list [PAGE]\n", prog);
     printf("  -t N      threads for ranged download (default 4)\n");
     printf("  -k        skip TLS certificate verification\n");
     printf("  -o DIR    output dir (default ./model, beside web/)\n");
     printf("  -m MODEL  model to download (e.g. -m qwen-q4km)\n");
-    printf("  -list     list AI models from /llmmodel/model2.txt\n");
+    printf("  -list [PAGE] list AI models, 20 per page (default page 1)\n");
     printf("\nExamples:\n");
     printf("  %s                       show this help\n", prog);
     printf("  %s -list                 list AI models (model2.txt)\n", prog);
+    printf("  %s -list 2               list AI models page 2\n", prog);
     printf("  %s -m qwen-q4km          download a model\n", prog);
     printf("  %s -t 8 -m qwen-q4km\n", prog);
 }
@@ -829,6 +834,7 @@ int main(int argc, char **argv)
 {
     int threads = 4;
     int list_mode = 0;
+    int list_page = 1;
     const char *outdir = "model";
     const char *model_arg = NULL;
 
@@ -837,10 +843,18 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) outdir = argv[++i];
         else if (!strcmp(argv[i], "-m") && i + 1 < argc) model_arg = argv[++i];
         else if (!strcmp(argv[i], "-k") || !strcmp(argv[i], "--insecure")) g_insecure = 1;
-        else if (!strcmp(argv[i], "-list")) list_mode = 1;
+        else if (!strcmp(argv[i], "-list")) {
+            list_mode = 1;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') {
+                int all = 1;
+                for (const char *d = argv[i + 1]; *d; d++) if (*d < '0' || *d > '9') { all = 0; break; }
+                if (all) list_page = atoi(argv[++i]);
+            }
+        }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(argv[0]); return 0; }
         else if (argv[i][0] == '-') { fprintf(stderr, "[model] unknown option: %s\n", argv[i]); return 1; }
     }
+    if (list_page < 1) list_page = 1;
     if (threads < 1) threads = 1;
     if (threads > 64) threads = 64;
     if (getenv("LLM_MODEL_INSECURE")) g_insecure = 1;
@@ -867,9 +881,12 @@ int main(int argc, char **argv)
             printf("[model] %s\n", ul);
             char *tl = fetch_text(ul);
             if (tl) {
-                printf("[model] AI list:\n");
-                int cnt = print_name_list(tl);
-                printf("[model] %d model(s)\n", cnt);
+                int total = 0;
+                int pages = 1;
+                printf("[model] AI list (page %d):\n", list_page);
+                int shown = print_name_list(tl, list_page, &total);
+                if (total > 0) pages = (total + 19) / 20;
+                printf("[model] page %d/%d, %d model(s) shown, %d total\n", list_page, pages, shown, total);
                 free(tl); free(ul);
                 return 0;
             }
