@@ -14,6 +14,11 @@
 - English documentation [README-en.md](README-en.md)
 - 扩展包文档 [ep-cn.md](ep-cn.md)
 - Extension package documentation [ep-en.md](ep-en.md)
+- 官方模型页网站:https://qingcai.l2.ink/model.php
+- Official model page website:https://qingcai.l2.ink/model.php
+- bug反馈:https://qingcai.l2.ink/bug.php
+- bug reports:https://qingcai.l2.ink/bug.php
+### 注意:官方网站服务器会不定时维护/Note: The official website servers undergo maintenance from time to time
 - 我们拥有vLLM的性能，ollama的下载工具，llama.cpp的优化与支持，我们的性能永远是未知/We possess vLLM's performance, Ollama's download tool, and llama.cpp's optimization and support. Our performance limit is forever unknown.
 
 ## 项目简介

@@ -119,7 +119,6 @@ HTTP 服务
 - `build/llm-smdx-http`
 - `build/llm-smdx-completion`
 - `build/llm-smdx-mtmd`
-- `build/llm-smdx-gguf-mtmd`
 - `build/llm-smdx-weight`
 - `build/llm-smdx-gpu`
 - `build/llm-smdx-npu`

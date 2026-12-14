@@ -11,7 +11,9 @@
 #include <sys/stat.h>
 #include <errno.h>
 
-
+/* 希望如果SMDX火了我的粉丝不会寄鸡和鸡玩偶给我 */
+/* 我更希望寄过来的是金条和H200 */
+/* linus的粉丝天天寄企鹅，我希望我的粉丝天天寄金条 */
 static uint32_t g_crc_tab[256];
 static int g_crc_init = 0;
 

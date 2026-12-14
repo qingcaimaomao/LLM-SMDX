@@ -11,6 +11,8 @@ set -eu
 cd "$(dirname "$0")"
 mkdir -p build build/lib
 
+# 什么FHS，我还FUCKS呢
+
 ESC=$(printf '\033')
 G="${ESC}[1;42m"
 BC="${ESC}[1;43m"
@@ -411,7 +413,7 @@ COMMON_SRCS="src/mt_gguf.c src/mt_quant.c src/mt_ref.c src/mt_forward.c src/mt_k
     src/mt_mtmd.c src/mt_json.c src/mt_npu.c src/mt_nnapi.c \
     src/mt_simd_x86.c src/mt_dx.c src/mt_quantize.c $GPU_SRC"
 CLI_SRCS="src/mt_cli_args.c src/mt_cli_shell.c src/mt_llm_cli.c src/mt_cli_http.c src/mt_ep.c src/mt_zip.c"
-EXTRA_SRCS="src/mt_http.c src/mt_completion.c src/mt_mtmd_tool.c \
+EXTRA_SRCS="src/mt_http.c src/mt_prefix.c src/mt_cekv.c src/mt_idsm.c src/mt_completion.c src/mt_mtmd_tool.c \
     src/mt_weight.c \
     src/mt_npu_test.c src/mt_vision.c src/mt_image.c src/mt_mm_tool.c"
 if [ "$GPU" = 1 ]; then
@@ -484,7 +486,6 @@ if [ -s "$tmpdir/fail" ]; then
     die "compile failed"
 fi
 
-# Surface warnings instead of hiding them in per-object logs.
 NWARN=0
 for src in $BUILD_SRCS; do
     log="$tmpdir/$(basename "$(obj_of "$src")").log"
@@ -504,11 +505,11 @@ objs_of() {
 COMMON_OBJS=$(objs_of "$COMMON_SRCS")
 CLI_OBJS=$(objs_of "$CLI_SRCS")
 
-$CC $COMMON_OBJS $CLI_OBJS $(obj_of src/mt_vision.c) $(obj_of src/mt_image.c) \
+$CC $COMMON_OBJS $CLI_OBJS $(obj_of src/mt_cekv.c) $(obj_of src/mt_idsm.c) $(obj_of src/mt_vision.c) $(obj_of src/mt_image.c) \
     -o build/llm-smdx-cli -lm -pthread -ldl $GPU_LIBS $RPA $EXPORT $IMG_LIBS $LDFLAGS \
     || die "failed to build LLM-SMDX"
 
-$CC $COMMON_OBJS $(obj_of src/mt_http.c) -o build/llm-smdx-http \
+$CC $COMMON_OBJS $(obj_of src/mt_http.c) $(obj_of src/mt_prefix.c) $(obj_of src/mt_cekv.c) $(obj_of src/mt_idsm.c) -o build/llm-smdx-http \
     -lm -pthread -ldl $GPU_LIBS $RPA $EXPORT $LDFLAGS || die "failed to build llm-smdx-http"
 
 $CC $COMMON_OBJS $(obj_of src/mt_completion.c) -o build/llm-smdx-completion \

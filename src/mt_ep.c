@@ -18,6 +18,8 @@
 #include <errno.h>
 #include <dlfcn.h>
 
+/* 冷知识:我以前的项目也存在ep扩展功能 */
+
 #define EP_NAME_MAX    96
 #define EP_SCRIPT_MAX  (1 << 20)
 #define EP_OUT_MAX     (8 << 10)

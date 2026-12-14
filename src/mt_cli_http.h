@@ -6,7 +6,6 @@
 
  
 
-/* 生成回调的特殊返回码：等生成锁超时（队列等待超时），HTTP 层转 503 */
 #define MT_CLI_HTTP_BUSY (-9)
 
 typedef int (*mt_cli_http_emit_fn)(void *emit_ud, const char *token_text);

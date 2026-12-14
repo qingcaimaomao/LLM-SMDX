@@ -24,7 +24,12 @@
 #include "mt_ref.h"
 #include "mt_family.h"
 #include "mt_json.h"
+#include "mt_prefix.h"
+#include "mt_cekv.h"
+#include "mt_idsm.h"
+#include "mt_quant.h"
 
+/* 你可以去看看Lake Hodges周边的百年蚂蚁大战，就和我们的一战一样 */
 static mt_gguf_file *g_f = NULL;
 static mt_cfg         g_cfg;
 static mt_kv_cache   *g_kv = NULL;
@@ -36,11 +41,22 @@ static float g_def_temp = 0.7f;
 static int   g_def_topk = 40;
 static float g_def_topp = 0.9f;
 
-static int *g_cache_ids = NULL;   /* g_ctx entries, allocated in main() */
+static int *g_cache_ids = NULL;
 static int  g_cache_n = 0;
+static mt_prefix *g_prefix = NULL;
+static int g_prefix_on = 1;
+static int g_prefix_nodes = 4096;
+static mt_cekv *g_cekv = NULL;
+static const char *g_cekv_path = NULL;
+static int g_cekv_entries = 512;
+static mt_idsm *g_idsm = NULL;
+static const char *g_idsm_path = NULL;
+static int g_idsm_kv_only = 0;
+static void *idsm_alloc_cb(size_t n){ return mt_idsm_alloc(g_idsm, n); }
 static const char *g_sys = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
 static const char *g_served_name = "LLM-SMDX";
-
+/* 有什么是Vim能做，而Emacs做不到的？ */
+/* 帮助乌干达的可怜儿童 */
 static long now_ms(void){
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec*1000L + t.tv_nsec/1000000L;
@@ -75,12 +91,13 @@ static int       g_queued = 0;
 static int       g_serving = 0;
 static int       g_served = 0;
 static long long g_wait_ms_total = 0;
+static long long g_pfx_hits = 0;
+static long long g_pfx_tok = 0;
 
 static int  utf8_cut(const char *b, int n);
 static int  send_chunk(int fd, const char *data, int len);
 static int  send_all(int fd, const char *buf, int len);
 
-/* 等生成锁。返回 0 取得锁；-1 超时（MT_HTTP_QUEUE_TIMEOUT 毫秒，0/未设 = 无限等，保持旧行为） */
 static int gen_lock_acquire(void){
     static int tmo = -1;
     int t = __atomic_load_n(&tmo, __ATOMIC_RELAXED);
@@ -245,7 +262,6 @@ static int stop_holdback(const char *s, int n, const char *const *stops, int ns)
     return best;
 }
 
-/* Emit text as one or more SSE data events. Returns 0, or -1 if the peer is gone. */
 static int sse_text(int fd, int is_chat, const char *s, int n){
     int off = 0;
     while(off < n){
@@ -281,7 +297,7 @@ static void send_sse_error(int fd, const char *msg){
                      msg ? msg : "error");
     send_chunk(fd, ev, n);
     send_chunk(fd, "data: [DONE]\n\n", (int)sizeof("data: [DONE]\n\n") - 1);
-    send_all(fd, "0\r\n\r\n", 5);   /* terminate the chunked body */
+    send_all(fd, "0\r\n\r\n", 5);
 }
 
 #define BE_MAX 32
@@ -291,6 +307,7 @@ typedef struct be_job {
     mt_kv_cache *kvc;
     int token, pos;
     int *ids; int n_ids;
+    int start_pos;
     float *out;
     int done, rc;
     pthread_cond_t cv;
@@ -398,7 +415,7 @@ static void *be_thread(void *arg){
 static int gen_batch_step(mt_kv_cache *kvc, int token, int pos, float *out){
     be_job jb;
     jb.kind = 0; jb.kvc = kvc; jb.token = token; jb.pos = pos;
-    jb.ids = NULL; jb.n_ids = 0; jb.out = out;
+    jb.ids = NULL; jb.n_ids = 0; jb.start_pos = 0; jb.out = out;
     jb.done = 0; jb.rc = -1; jb.next = NULL;
     pthread_cond_init(&jb.cv, NULL);
     pthread_mutex_lock(&be_mtx);
@@ -412,10 +429,19 @@ static int gen_batch_step(mt_kv_cache *kvc, int token, int pos, float *out){
     return jb.rc;
 }
 
-static int gen_batch_prefill(mt_kv_cache *kvc, int *ids, int n_ids, float *out){
+static int gen_batch_prefill(mt_kv_cache *kvc, int *ids, int n_ids, float *out, int start_pos){
+    if(start_pos > 0){
+        pthread_mutex_lock(&g_kernel_lock);
+        float *lg = mt_forward_batch(g_f, &g_cfg, kvc, ids, n_ids, start_pos);
+        pthread_mutex_unlock(&g_kernel_lock);
+        if(!lg) return -1;
+        memcpy(out, lg, (size_t)g_cfg.vocab_size * sizeof(float));
+        free(lg);
+        return 0;
+    }
     be_job jb;
     jb.kind = 1; jb.kvc = kvc; jb.token = 0; jb.pos = 0;
-    jb.ids = ids; jb.n_ids = n_ids; jb.out = out;
+    jb.ids = ids; jb.n_ids = n_ids; jb.start_pos = 0; jb.out = out;
     jb.done = 0; jb.rc = -1; jb.next = NULL;
     pthread_cond_init(&jb.cv, NULL);
     pthread_mutex_lock(&be_mtx);
@@ -491,7 +517,6 @@ static void kvc_release(mt_kv_cache *k){
     mt_kv_free(k);
 }
 
-/* Returns generated token count; finish=0 stop, 1 length, -1..-3 errors. */
 static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, int max_tokens,
                            int *prompt_n, int *finish, int sfd, mt_sampler *samp,
                            const char *const *stops, int n_stops, int *client_gone,
@@ -526,11 +551,36 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
     if(truncated_out) *truncated_out = trunc;
 
     int common = 0;
+    int cekv_hit = 0;
+    int can_reuse = !g_cfg.is_hybrid && !g_cfg.is_gpt2 && n > 1;
+    if(can_reuse && g_prefix_on && g_prefix){
+        common = mt_prefix_match(g_prefix, iv, n, kvc);
+        if(common > 0){
+            __atomic_add_fetch(&g_pfx_hits, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_pfx_tok, common, __ATOMIC_RELAXED);
+        }
+    }
+    if(can_reuse && common < n && g_cekv){
+        int c = mt_cekv_match(g_cekv, iv, n, kvc);
+        if(c > common){
+            common = c;
+            if(c == n) cekv_hit = 1;
+            __atomic_add_fetch(&g_pfx_hits, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_pfx_tok, common, __ATOMIC_RELAXED);
+        }
+    }
+    if(common >= n) common = n - 1;
 
     int pos = n;
     float *lgb = (float*)malloc((size_t)g_cfg.vocab_size * sizeof(float));
     if(!lgb){ free(iv); return -1; }
-    if(gen_batch_prefill(kvc, iv, n, lgb) != 0){ free(lgb); free(iv); return -1; }
+    if(common > 0){
+        if(gen_batch_prefill(kvc, iv + common, n - common, lgb, common) != 0){
+            free(lgb); free(iv); return -1;
+        }
+    } else {
+        if(gen_batch_prefill(kvc, iv, n, lgb, 0) != 0){ free(lgb); free(iv); return -1; }
+    }
 
     int eos = g_cfg.info.eos_id;
     int *gen = (int*)malloc((size_t)max_tokens * sizeof(int));
@@ -619,6 +669,13 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
     snprintf(out, (size_t)cap, "%s", txt);
 
     if(prompt_n) *prompt_n = n;
+
+    if(!cekv_hit && !gone && !trunc && !g_cfg.is_hybrid && !g_cfg.is_gpt2 && n > 1){
+        if(g_prefix_on && g_prefix && common < n)
+            mt_prefix_insert(g_prefix, iv, n, kvc);
+        if(g_cekv)
+            mt_cekv_insert(g_cekv, iv, n, kvc);
+    }
 
     fprintf(stderr, "[http] prompt=%d (cached %d) gen=%d%s%s  %.0fms  %.2f tok/s\n",
             n, common, gn, trunc ? " [truncated]" : "", gone ? " [client-gone]" : "",
@@ -840,11 +897,14 @@ static int handle_one(int fd){
             int qd = __atomic_load_n(&g_queued, __ATOMIC_RELAXED);
             int sv = __atomic_load_n(&g_serving, __ATOMIC_RELAXED);
             int sd = __atomic_load_n(&g_served, __ATOMIC_RELAXED);
+            long long ph = __atomic_load_n(&g_pfx_hits, __ATOMIC_RELAXED);
+            long long pt = __atomic_load_n(&g_pfx_tok, __ATOMIC_RELAXED);
             snprintf(body, sizeof body,
                      "{\"status\":\"ok\",\"model\":\"%s\",\"ctx\":%d,\"engine\":\"LLM-SMDX\","
-                     "\"busy\":%s,\"queued\":%d,\"serving\":%d,\"served\":%d,\"avg_wait_ms\":%.1f}",
+                     "\"busy\":%s,\"queued\":%d,\"serving\":%d,\"served\":%d,\"avg_wait_ms\":%.1f,"
+                     "\"pfx_hits\":%lld,\"pfx_cached_tok\":%lld}",
                      g_served_name, g_ctx, g_busy ? "true" : "false", qd, sv, sd,
-                     sd > 0 ? (double)wt / (double)sd : 0.0);
+                     sd > 0 ? (double)wt / (double)sd : 0.0, ph, pt);
             respond(fd, 200, "application/json", body);
         } else if(!strcmp(path, "/v1/models")){
             if(!http_authorized(req, hdr_end, query)){ send_error(fd, 401, "unauthorized"); free(req); return 0; }
@@ -1081,6 +1141,12 @@ int main(int argc, char **argv){
         if(!strcmp(argv[i], "-m") && i+1 < argc) model = argv[++i];
         else if(!strcmp(argv[i], "-model") && i+1 < argc) g_served_name = argv[++i];
         else if(!strcmp(argv[i], "-host") && i+1 < argc) host = argv[++i];
+        else if(!strcmp(argv[i], "-cekv") && i+1 < argc) g_cekv_path = argv[++i];
+        else if(!strcmp(argv[i], "-idsm")){
+            if(i+1 < argc && !strcmp(argv[i+1], "kv")){ g_idsm_kv_only = 1; i++; }
+            if(i+1 < argc && argv[i+1][0] != '-') g_idsm_path = argv[++i];
+            if(!g_idsm_path) g_idsm_path = "smdx.idsm";
+        }
         else if(!strcmp(argv[i], "-port") && i+1 < argc){
             char *ep = NULL; errno = 0;
             long v = strtol(argv[++i], &ep, 10);
@@ -1164,6 +1230,8 @@ int main(int argc, char **argv){
                    "  \033[1;33m-topk\033[0m <N>       default top-k                        \033[2m[default 40]\033[0m\n"
                    "  \033[1;33m-topp\033[0m <x>       default top-p                        \033[2m[default 0.9]\033[0m\n"
                    "  \033[1;33m-key\033[0m <token>    require Bearer token or ?key=      \033[2m[default none]\033[0m\n"
+                   "  \033[1;33m-cekv\033[0m <path>    persistent KV cache file (mmap)     \033[2m[default off]\033[0m\n"
+                   "  \033[1;33m-idsm\033[0m [kv] [path] private disk-backed memory pool \033[2m[default off]\033[0m\n"
                    "  \033[1;33m-system\033[0m <str>   custom system prompt\n"
                    "\n\033[1;35mENDPOINTS\033[0m\n"
                    "  \033[1;33mGET\033[0m  /health, /v1/models\n"
@@ -1211,9 +1279,49 @@ int main(int argc, char **argv){
     mt_ref_set_threads(threads);
 
     g_kv_type = kv_type;
+    if(g_idsm_path){
+        int nkv_layers = g_cfg.n_layers;
+        for(int l = 0; l < g_cfg.n_layers; l++) if(g_cfg.is_recr && g_cfg.is_recr[l]) nkv_layers--;
+        size_t rowb = (size_t)g_cfg.kv_dim * (size_t)mt_type_size((uint32_t)kv_type);
+        size_t one_kv = (size_t)nkv_layers * (size_t)g_ctx * rowb * 2;
+        size_t one_tmp = (size_t)g_ctx * (size_t)g_cfg.kv_dim * 2 * sizeof(float);
+        size_t need = (one_kv + one_tmp + 1024*1024) * BE_MAX
+                    + (size_t)be_max * g_cfg.vocab_size * sizeof(float)
+                    + 32u*1024u*1024u;
+        char ierr[256] = {0};
+        g_idsm = mt_idsm_create(g_idsm_path, need, ierr, sizeof ierr);
+        if(!g_idsm){
+            fprintf(stderr, "[idsm] refuse to start: %s (path=%s need=%.0fMB)\n",
+                    ierr[0] ? ierr : "create failed", g_idsm_path, (double)need/1048576.0);
+            return 3;
+        }
+        mt_kv_set_ext_alloc(idsm_alloc_cb);
+        fprintf(stderr, "[idsm] enabled: %s cap=%.0fMB used=%.0fMB mode=%s\n",
+                mt_idsm_path(g_idsm), (double)mt_idsm_capacity(g_idsm)/1048576.0,
+                (double)mt_idsm_used(g_idsm)/1048576.0,
+                g_idsm_kv_only ? "kv" : "general");
+    }
     g_kv = mt_kv_create_typed_map(g_cfg.n_layers, g_ctx, g_cfg.kv_dim, kv_type,
                                   g_cfg.is_recr);
     if(!g_kv){ fprintf(stderr, "kv alloc failed (ctx=%d)\n", g_ctx); return 1; }
+    if(g_idsm){
+        pthread_mutex_lock(&kvc_pool_mtx);
+        for(int i = 0; i < BE_MAX; i++){
+            mt_kv_cache *k = make_kvc();
+            if(!k){ fprintf(stderr, "[idsm] prewarm kvc failed at %d\n", i); pthread_mutex_unlock(&kvc_pool_mtx); return 3; }
+            kvc_pool[i] = k;
+        }
+        pthread_mutex_unlock(&kvc_pool_mtx);
+        fprintf(stderr, "[idsm] prewarmed %d kvc, used=%.0fMB\n",
+                BE_MAX, (double)mt_idsm_used(g_idsm)/1048576.0);
+    }
+    g_prefix = mt_prefix_new(g_ctx, g_prefix_nodes);
+    if(!g_prefix){ fprintf(stderr, "prefix cache alloc failed\n"); return 1; }
+    if(g_cekv_path){
+        g_cekv = mt_cekv_open(g_cekv_path, g_kv, g_cekv_entries);
+        if(!g_cekv) fprintf(stderr, "cekv open failed: %s (disabled)\n", g_cekv_path);
+        else fprintf(stderr, "cekv enabled: %s\n", g_cekv_path);
+    }
     if(g_cfg.is_hybrid){
         int hk = g_cfg.ssm_d_state, nk = g_cfg.ssm_n_group;
         int nv = g_cfg.ssm_dt_rank, hv = (nv > 0) ? g_cfg.ssm_d_inner / nv : hk;
@@ -1226,7 +1334,9 @@ int main(int argc, char **argv){
     g_cache_ids = (int*)malloc((size_t)g_ctx * sizeof(int));
     if(!g_cache_ids){ fprintf(stderr, "cache alloc failed (ctx=%d)\n", g_ctx); return 1; }
 
-    be_logits = (float*)malloc((size_t)be_max * g_cfg.vocab_size * sizeof(float));
+    be_logits = (float*)(g_idsm && !g_idsm_kv_only
+                  ? idsm_alloc_cb((size_t)be_max * g_cfg.vocab_size * sizeof(float))
+                  : malloc((size_t)be_max * g_cfg.vocab_size * sizeof(float)));
     if(!be_logits){ fprintf(stderr, "batch logits alloc failed (vocab=%d)\n", g_cfg.vocab_size); return 1; }
     { pthread_t th;
       if(pthread_create(&th, NULL, be_thread, NULL) != 0){
@@ -1308,5 +1418,8 @@ int main(int argc, char **argv){
         }
     }
     close(srv);
+    mt_cekv_close(g_cekv);
+    mt_prefix_free(g_prefix);
+    mt_idsm_close(g_idsm);
     return 0;
 }

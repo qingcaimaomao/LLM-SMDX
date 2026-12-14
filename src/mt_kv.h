@@ -30,9 +30,11 @@ typedef struct mt_kv_cache {
     float *conv_state;      
     float *ssm_state;       
     int   conv_pos;         
+    int   idsm_ext;         
 } mt_kv_cache;
 
 const char *mt_kv_type_name(int t);
+void mt_kv_set_ext_alloc(void *(*fn)(size_t));
 
 mt_kv_cache *mt_kv_create(int n_layers, int max_ctx, int kv_dim);
 mt_kv_cache *mt_kv_create_typed(int n_layers, int max_ctx, int kv_dim, int kv_type);

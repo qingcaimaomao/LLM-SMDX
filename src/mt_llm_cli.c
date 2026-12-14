@@ -52,6 +52,8 @@ AI纷扰乱心弦，执相求道隔万渊。
 #include "mt_quant.h"
 #include "mt_forward.h"
 #include "mt_kv.h"
+#include "mt_cekv.h"
+#include "mt_idsm.h"
 #include "mt_sampler.h"
 #include "mt_bpe.h"
 #include "mt_family.h"
@@ -166,6 +168,7 @@ static void *loader_spin(void *arg){
 }
 
 /* 落魄谷中寒风吹 春秋蝉鸣少年归---蛊真人 */
+/* 落魄谷中tok吹 NPU鸣AI归 */
 
 static float *mt_prefill_run(mt_gguf_file *f, mt_cfg *cfg, mt_kv_cache *kv,
                              const int *ids, int n, int *pos,
@@ -218,9 +221,12 @@ typedef struct {
 } cli_http_gen_ctx;
 static cli_http_gen_ctx g_http_gen;
 
+static mt_cekv *g_cekv = NULL;
+static mt_idsm *g_idsm = NULL;
+static void *cli_idsm_alloc_cb(size_t n){ return mt_idsm_alloc(g_idsm, n); }
+
 /* 我想要说的AI们都说过了---草东街派对 */
 
-/* 等生成锁；MT_HTTP_QUEUE_TIMEOUT 毫秒，0/未设 = 无限等（旧行为） */
 static int cli_gen_lock(pthread_mutex_t *m){
     static int tmo = -1;
     int t = __atomic_load_n(&tmo, __ATOMIC_RELAXED);
@@ -354,6 +360,7 @@ static double _cli_now_ms(void){
 }
 
 /* 中国式教育真的很恐怖，到底有多少孩子因为这种教育方式而死，为什么你只考了99而不是100分？你看看别人家的孩子 */
+/* 不要相信中国教育局 */
 
 #include <signal.h>
 static void mt_crash_dbg(int sig){
@@ -395,6 +402,8 @@ static void mt_cand_update(const float *lg, int vocab, int C){
 }
 
 #define MT_PIC_MAX 8
+
+/* 676767 */
 
 static int mt_pic_parse(const char *line, char **out, int max, char **clean){
     if(!line || !out || !clean) return -1;
@@ -565,7 +574,7 @@ int main(int argc, char **argv){
     mt_npu_init(a.npu_layers);
     mt_forward_set_force_f32(a.force_f32);
 
-    {
+    if(!a.idsm_path){
         int nkv = 0;
         double per_ctx = 0;
         double need = mt_kv_plan_bytes(cfg.n_layers, a.ctx, cfg.kv_dim, a.kv_type,
@@ -609,6 +618,25 @@ int main(int argc, char **argv){
         }
     }
 
+    if(a.idsm_path){
+        int nkv = 0;
+        double per_ctx = 0;
+        double need = mt_kv_plan_bytes(cfg.n_layers, a.ctx, cfg.kv_dim, a.kv_type,
+                                       cfg.is_recr, &nkv, &per_ctx);
+        size_t bytes = (size_t)need + 32u*1024u*1024u;
+        char ierr[256] = {0};
+        g_idsm = mt_idsm_create(a.idsm_path, bytes, ierr, sizeof ierr);
+        if(!g_idsm){
+            fprintf(stderr, "[idsm] refuse to start: %s (path=%s need=%.0fMB)\n",
+                    ierr[0] ? ierr : "create failed", a.idsm_path, (double)bytes/1048576.0);
+            return 3;
+        }
+        mt_kv_set_ext_alloc(cli_idsm_alloc_cb);
+        fprintf(stderr, "[idsm] enabled: %s cap=%.0fMB used=%.0fMB\n",
+                mt_idsm_path(g_idsm), (double)mt_idsm_capacity(g_idsm)/1048576.0,
+                (double)mt_idsm_used(g_idsm)/1048576.0);
+    }
+
     mt_kv_cache *kv = mt_kv_create_typed_map(cfg.n_layers, a.ctx, cfg.kv_dim, a.kv_type,
                                             cfg.is_recr);
     if(kv && cfg.is_hybrid){
@@ -622,6 +650,11 @@ int main(int argc, char **argv){
         }
     }
     if(!kv){ MT_ERR("KV cache alloc failed (lower -ctx or use -kv q8_0)\n"); return 1; }
+    if(a.cekv_path){
+        g_cekv = mt_cekv_open(a.cekv_path, kv, 64);
+        if(!g_cekv) fprintf(stderr, "cekv open failed: %s (disabled)\n", a.cekv_path);
+        else fprintf(stderr, "cekv enabled: %s\n", a.cekv_path);
+    }
     g_spin_paused = 1;
     if(a.dev){
     g_mt_dev = 1;
@@ -697,7 +730,16 @@ int main(int argc, char **argv){
 
     mt_forward_k16_prebuild(f, cfg.n_layers, cfg.n_embd, cfg.n_ff);
     mt_forward_i8_prebuild(f, cfg.n_layers, cfg.n_embd, cfg.n_ff);
-    logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
+    int cekv_reuse = g_cekv && n_sys > 1 && !cfg.is_hybrid && !cfg.is_gpt2;
+    int common = cekv_reuse ? mt_cekv_match(g_cekv, sys_ids, n_sys, kv) : 0;
+    if(cekv_reuse && common == n_sys){
+        pos = n_sys - 1;
+        logits = mt_prefill_run(f, &cfg, kv, sys_ids + n_sys - 1, 1, &pos, _pb, a.ctx, logits);
+        fprintf(stderr, "[cekv] system prompt restored: %d tokens\n", n_sys);
+    } else {
+        logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
+        if(cekv_reuse) mt_cekv_insert(g_cekv, sys_ids, n_sys, kv);
+    }
     if(n_sys > 0 && !logits){ MT_ERR("prefill failed\n"); return 1; }
 
     g_http_gen.f = f;
@@ -798,7 +840,16 @@ int main(int argc, char **argv){
             pthread_mutex_lock(&g_http_gen.lock);
             pos = 0;
             if(kv) kv->n_used = 0;
-            logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
+            int cekv_reuse = g_cekv && n_sys > 1 && !cfg.is_hybrid && !cfg.is_gpt2;
+            int common = cekv_reuse ? mt_cekv_match(g_cekv, sys_ids, n_sys, kv) : 0;
+            if(cekv_reuse && common == n_sys){
+                pos = n_sys - 1;
+                logits = mt_prefill_run(f, &cfg, kv, sys_ids + n_sys - 1, 1, &pos, _pb, a.ctx, logits);
+                fprintf(stderr, "[cekv] system prompt restored: %d tokens\n", n_sys);
+            } else {
+                logits = mt_prefill_run(f, &cfg, kv, sys_ids, n_sys, &pos, _pb, a.ctx, logits);
+                if(cekv_reuse) mt_cekv_insert(g_cekv, sys_ids, n_sys, kv);
+            }
             printf("[clear] history cleared, pos reset to %d\n", pos);
             pthread_mutex_unlock(&g_http_gen.lock);
             mt_shell_prompt();
@@ -884,8 +935,6 @@ int main(int argc, char **argv){
             fflush(stdout);
         }
 
-        /* Encode without clipping first (one token per byte at worst), then
-           truncate to the context window + warn - never drop input silently. */
         size_t enc_sz = strlen(msg) + 32;
         if(enc_sz > (size_t)INT_MAX) enc_sz = (size_t)INT_MAX;
         int cap_ids = (int)enc_sz;
@@ -920,7 +969,6 @@ int main(int argc, char **argv){
             fprintf(stderr,"encode failed\n"); mt_shell_prompt(); continue;
         }
 
-        /* same policy as the HTTP server: keep head 64 + tail, drop the middle */
         {
             int keep = a.ctx - 4;
             if(keep < 8) keep = 8;
@@ -1199,7 +1247,9 @@ int main(int argc, char **argv){
     free(line);
     if(logits) free(logits);
     mt_gpu_stats();
+    mt_cekv_close(g_cekv);
     mt_kv_free(kv);
+    mt_idsm_close(g_idsm);
     mt_bpe_free(bpe);
     mt_gguf_close(f);
     return 0;

@@ -119,7 +119,6 @@ Prints `<不支持图片输入>` when the model has no vision tower (mmproj).
 - `build/llm-smdx-http`
 - `build/llm-smdx-completion`
 - `build/llm-smdx-mtmd`
-- `build/llm-smdx-gguf-mtmd`
 - `build/llm-smdx-weight`
 - `build/llm-smdx-gpu`
 - `build/llm-smdx-npu`

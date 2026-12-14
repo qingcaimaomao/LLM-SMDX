@@ -9,8 +9,21 @@
 #include <arm_neon.h>
 #endif
 
-#define DX_NS (MT_DX_BLK / 32)
+/* 来自中原一群伙伴 */
+/* 台独是脑子有问题吗？ */
 
+#define DX_NS (MT_DX_BLK / 32)
+/* 我:你好 */
+/* claude:你好 */
+/* A畜:检测到中国用户 */
+/* A畜:等等，等他充完会员 */
+/* 我:已充值会员 */
+/* A畜:就是现在！ */
+/* 我:claude你在吗？ */
+/* claude:对不起你的账户已被封禁 */
+/* 我:？ */
+
+/* claude不要封我的号啊 */
 int mt_dx_is(uint32_t type){
     return type >= MT_DX_BASE && type <= MT_DX_LAST;
 }
@@ -74,6 +87,9 @@ static void dx_get(const uint8_t *p, int w, int *q){
     }
 }
 
+/* 羊驼🦙:我的体重大，但是走路慢 */
+/* o羊驼:我的体重比较小，但是走路很慢，并且你必须启动我的外骨骼后端我才可以工作 */
+/* 鸡:上面的两个扎啤吧(<_<) */
 int mt_dx_quantize_row(const float *x, int cols, int a, int b, uint8_t *out){
     if(!x || !out || cols <= 0 || cols % MT_DX_BLK) return -1;
     int sub = 3 + 2 * a + 2 * b;
@@ -961,3 +977,8 @@ uint8_t *mt_dx_quantize_tensor(const void *W, uint32_t stype, int rows, int cols
     free(buf);
     return out;
 }
+/* 后面的什么时候写？ */
+/* 我不知道啊 */
+/* 优化应该是叫@linge写吧 */
+/* 好像应该是叫@djb写 */
+/* 上面的注释是假的，SMDX是我一个人写的而不是团队，至于djb是什么？你不需要知道 */

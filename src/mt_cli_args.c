@@ -40,6 +40,9 @@ void mt_args_default(mt_cli_args *a){
     a->web          = 0;
     a->web_port     = 8080;
     a->web_lang     = "cn";
+    a->cekv_path    = NULL;
+    a->idsm_path    = NULL;
+    a->idsm_kv_only = 0;
 }
 
 void mt_args_help(void){
@@ -57,8 +60,8 @@ void mt_args_help(void){
         "\n" MT_S "MODEL" MT_R "\n"
         "  " MT_O "-m" MT_R " <path>        model file (.gguf)                    " MT_D "[required]" MT_R "\n"
         "\n" MT_S "PERFORMANCE" MT_R "\n"
-        "  " MT_O "-t" MT_R " <N>           CPU threads / 核数                      " MT_D "[default min(4,核数)]" MT_R "\n"
-        "               " MT_D "8 核同构机上实测 4 线程最快；再往上会被小核拖尾" MT_R "\n"
+        "  " MT_O "-t" MT_R " <N>           CPU threads                             " MT_D "[default min(4,cores)]" MT_R "\n"
+        "               " MT_D "4 threads measured fastest on an 8-core homogeneous chip; more threads get dragged by little cores" MT_R "\n"
         "  " MT_O "-ctx" MT_R " <N>         context window, tokens                  " MT_D "[default 2048]" MT_R "\n"
         "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default auto]" MT_R "\n"
         "  " MT_O "-no-mmap" MT_R "       load weights into heap, skip page cache\n"
@@ -88,6 +91,10 @@ void mt_args_help(void){
         "  " MT_O "-no-error" MT_R "      skip the pre-flight memory check (run at your own risk)\n"
         "  " MT_O "-http-port" MT_R " <N>  change the listen port\n"
         "  " MT_O "-http-key" MT_R " <str> require Authorization: Bearer <str>\n"
+        "  " MT_O "-cekv" MT_R " <path>     persistent KV cache file (mmap)      " MT_D "[default off]" MT_R "\n"
+        "               " MT_D "reuse system-prompt KV across restarts" MT_R "\n"
+        "  " MT_O "-idsm" MT_R " [kv] [path] private disk-backed memory pool     " MT_D "[default off]" MT_R "\n"
+        "               " MT_D "KV cache lives in a preallocated file; no root needed" MT_R "\n"
         "\n" MT_S "WEB" MT_R "\n"
         "  " MT_O "-web" MT_R " <cn|en> [port] serve web/ folder as chat UI  " MT_D "[default off]" MT_R "\n"
         "               " MT_D "port default 8080; shares this CLI's context" MT_R "\n"
@@ -97,17 +104,17 @@ void mt_args_help(void){
         "  " MT_O "-ep-yes" MT_R "        auto-approve extensions that ask to take over the CLI loop\n"
         "  " MT_O "-ep-no" MT_R "         refuse to load them at all\n"
         "\n" MT_S "DEBUG" MT_R "\n"
-        "  " MT_O "-Rr" MT_R " <4bit|5bit>  Q5_0 权重重排精度                         " MT_D "[default 5bit]" MT_R "\n"
-        "               " MT_D "4bit 少读约 1/4 字节，但会改变数值（重新量化）" MT_R "\n"
-        "  " MT_O "-Rrffn" MT_R " <4bit|5bit>  ffn_down(Q6_K) 是否也压 int4            " MT_D "[default 5bit]" MT_R "\n"
-        "  " MT_O "-Rw" MT_R " <off|ffn|all> 权重压成 int4 4-row (4.5bit/值)         " MT_D "[default off]" MT_R "\n"
-        "               " MT_D "ffn 只压 FFN gate/up/down；all 再加注意力和词表头" MT_R "\n"
-        "  " MT_O "-Rq" MT_R " <8bit|off>  Q4_K/Q6_K 展宽为 1 字节/值走 VNNI          " MT_D "[default off]" MT_R "\n"
-        "  " MT_O "-Rk" MT_R " <off|all|ffn> Q4_K-lite 缓存(3.97bit/值)              " MT_D "[default off]" MT_R "\n"
-        "               " MT_D "ffn 只压 FFN gate/up，质量风险最小；all 含输出层" MT_R "\n"
-        "  " MT_O "-Rc" MT_R " <N>          输出层只算 top-N 候选 token 行           " MT_D "[default off]" MT_R "\n"
-        "  " MT_O "-Rcr" MT_R " <N>         候选集每 N 步全量刷新一次               " MT_D "[default 16]" MT_R "\n"
-        "               " MT_D "4bit 让 prefill 的 down 段用 4 token x 4 行内核；会改数值" MT_R "\n"
+        "  " MT_O "-Rr" MT_R " <4bit|5bit>  Q5_0 weight reorder precision            " MT_D "[default 5bit]" MT_R "\n"
+        "               " MT_D "4bit reads ~1/4 fewer bytes but changes values (re-quantized)" MT_R "\n"
+        "  " MT_O "-Rrffn" MT_R " <4bit|5bit>  compress ffn_down(Q6_K) to int4 too    " MT_D "[default 5bit]" MT_R "\n"
+        "  " MT_O "-Rw" MT_R " <off|ffn|all> compress weights to int4 4-row (4.5bit/val)" MT_D "[default off]" MT_R "\n"
+        "               " MT_D "ffn packs only FFN gate/up/down; all also packs attention and vocab head" MT_R "\n"
+        "  " MT_O "-Rq" MT_R " <8bit|off>  widen Q4_K/Q6_K to 1 byte/val for VNNI    " MT_D "[default off]" MT_R "\n"
+        "  " MT_O "-Rk" MT_R " <off|all|ffn> Q4_K-lite cache (3.97bit/val)           " MT_D "[default off]" MT_R "\n"
+        "               " MT_D "ffn packs only FFN gate/up, least quality risk; all includes output layer" MT_R "\n"
+        "  " MT_O "-Rc" MT_R " <N>          compute only top-N candidate token rows    " MT_D "[default off]" MT_R "\n"
+        "  " MT_O "-Rcr" MT_R " <N>         refresh the candidate set fully every N steps" MT_D "[default 16]" MT_R "\n"
+        "               " MT_D "4bit makes prefill down stage use a 4-token x 4-row kernel; changes values" MT_R "\n"
         "  " MT_O "-dev" MT_R "           print kv_check / prefill / profile timings\n"
         "  " MT_O "-v" MT_R "             verbose output\n"
         "\n" MT_S "SHELL" MT_R "\n"
@@ -207,6 +214,13 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         if(!strcmp(k,"-ep-yes")){ a->ep_yes=1; continue; }
         if(!strcmp(k,"-ep-no")){ a->ep_no=1; continue; }
         if(!strcmp(k,"-no-error")){ a->no_error=1; continue; }
+        if(!strcmp(k,"-cekv") && i+1<argc){ a->cekv_path = argv[++i]; continue; }
+        if(!strcmp(k,"-idsm")){
+            if(i+1 < argc && !strcmp(argv[i+1], "kv")){ a->idsm_kv_only = 1; i++; }
+            if(i+1 < argc && argv[i+1][0] != '-') a->idsm_path = argv[++i];
+            if(!a->idsm_path) a->idsm_path = "smdx.idsm";
+            continue;
+        }
         if(!strcmp(k,"-web") && i+1<argc){
             const char *lang = argv[++i];
             if(strcmp(lang,"cn") && strcmp(lang,"en")){

@@ -38,6 +38,14 @@ static inline float h2f(uint16_t h){
 }
 
  
+static void *(*g_kv_ext_alloc)(size_t) = NULL;
+void mt_kv_set_ext_alloc(void *(*fn)(size_t)){ g_kv_ext_alloc = fn; }
+
+static void *kv_buf_alloc(size_t n){
+    if(g_kv_ext_alloc) return g_kv_ext_alloc(n);
+    return calloc(1, n);
+}
+
 static size_t row_bytes(const mt_kv_cache *c){
     switch(c->kv_type){
     case MT_KV_F16:  return (size_t)c->kv_dim * 2;
@@ -77,9 +85,10 @@ mt_kv_cache *mt_kv_create_typed_map(int n_layers,int max_ctx,int kv_dim,int kv_t
     if(rb > SIZE_MAX / row_total) { mt_kv_free(c); return NULL; }
     size_t n = row_total * rb;
     if(n){
-        c->k=calloc(1,n);
-        c->v=calloc(1,n);
+        c->k=kv_buf_alloc(n);
+        c->v=kv_buf_alloc(n);
         if(!c->k||!c->v){mt_kv_free(c);return NULL;}
+        if(g_kv_ext_alloc) c->idsm_ext = 1;
     }
      
     if((size_t)max_ctx > SIZE_MAX / (size_t)kv_dim ||
@@ -87,8 +96,9 @@ mt_kv_cache *mt_kv_create_typed_map(int n_layers,int max_ctx,int kv_dim,int kv_t
        (size_t)max_ctx * (size_t)kv_dim * 2 > SIZE_MAX / sizeof(float)){
         mt_kv_free(c); return NULL;
     }
-    c->tmp=calloc((size_t)max_ctx*kv_dim*2, sizeof(float));
+    c->tmp=kv_buf_alloc((size_t)max_ctx*kv_dim*2*sizeof(float));
     if(!c->tmp){mt_kv_free(c);return NULL;}
+    if(g_kv_ext_alloc) c->idsm_ext = 1;
     return c;
 }
 
@@ -161,7 +171,7 @@ float *mt_kv_ssm_slot(mt_kv_cache *c, int layer){
 void mt_kv_free(mt_kv_cache *c){
     if(!c)return;
     free(c->layer_slot);
-    free(c->k); free(c->v); free(c->tmp);
+    if(!c->idsm_ext){ free(c->k); free(c->v); free(c->tmp); }
     free(c->conv_state); free(c->ssm_state);
     free(c);
 }

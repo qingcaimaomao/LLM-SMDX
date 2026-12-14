@@ -15,6 +15,10 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 
+/* 不想脱离gguf生态的我:QwQ */
+/* 研究出dx量化的我:awq */
+/* 被精度误差气死的我:QAQ */
+
 static char g_gguf_err[256];
 
 static void gguf_set_err(const char *fmt, ...){
@@ -22,7 +26,7 @@ static void gguf_set_err(const char *fmt, ...){
     vsnprintf(g_gguf_err, sizeof g_gguf_err, fmt, ap);
     va_end(ap);
 }
-
+/* :wq */
 const char *mt_gguf_error(void){
     return g_gguf_err[0] ? g_gguf_err : "unknown error";
 }

@@ -6,8 +6,6 @@
 
 #include "mt_image.h"
 
- 
-/* PPM header fields are whitespace separated and may carry # comments */
 static int ppm_int(FILE *f, int *out){
     int c;
     for(;;){

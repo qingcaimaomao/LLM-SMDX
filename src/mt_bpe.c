@@ -7,6 +7,7 @@
 #include <string.h>
 #include <limits.h>
 
+/* 我太帅了 */
 typedef struct { int left, right, rank; } bpe_merge;
 typedef struct { char *key; int klen; int id; } bpe_hent;
 
@@ -346,13 +347,12 @@ static int find_merged_id(mt_bpe *b, int lid, int rid){
     return ht_find(b, whole, ln + rn);
 }
 
-/* ---- merge heap: (rank, position) ordered, O(n log n) BPE ---- */
 
 typedef struct { int rank; int pos; int lid, rid; } bpe_he;
 
 static int he_better(const bpe_he *a, const bpe_he *b){
     if(a->rank != b->rank) return a->rank < b->rank;
-    return a->pos < b->pos;          /* leftmost wins on equal rank */
+    return a->pos < b->pos;  
 }
 
 typedef struct { bpe_he *v; int n, cap; } bpe_heap;
@@ -417,7 +417,7 @@ int mt_bpe_encode(mt_bpe *b, const char *text, int *out, int cap){
         if(!prv || !nxt || !alive || heap_push(&h, (bpe_he){0}) < 0){
             free(prv); free(nxt); free(alive); free(h.v);
         } else {
-            h.n = 0;   /* the push above only served as an allocation probe */
+            h.n = 0; 
             for(int i = 0; i < n; i++){ prv[i] = i - 1; nxt[i] = (i + 1 < n) ? i + 1 : -1; alive[i] = 1; }
             int oom = 0;
             for(int i = 0; i + 1 < n && !oom; i++){
@@ -432,10 +432,9 @@ int mt_bpe_encode(mt_bpe *b, const char *text, int *out, int cap){
                 if(r < 0 || !alive[r]) continue;
                 if(ids[l] != e.lid || ids[r] != e.rid) continue;
                 int rk = find_merge_rank(b, ids[l], ids[r]);
-                if(rk != e.rank) continue;             /* stale heap entry */
-
+                if(rk != e.rank) continue;
                 int merged = find_merged_id(b, ids[l], ids[r]);
-                if(merged < 0) break;                  /* same stop rule as before */
+                if(merged < 0) break;
                 ids[l] = merged;
                 alive[r] = 0;
                 nxt[l] = nxt[r];

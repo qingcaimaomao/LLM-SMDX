@@ -4,7 +4,7 @@ LLM-SMDX's extension mechanism. A `.sxep` file is an uncompressed ZIP holding C 
 
 ## A minimal example
 
-Structure first, rules after. `hello.sxep` unpacks to three files:
+Structure first, rules after. `.sxep` unpacks to three files:
 
 ```
 sxep.json     name, version, description

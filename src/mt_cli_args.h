@@ -48,6 +48,9 @@ typedef struct {
     int   web;
     int   web_port;
     const char *web_lang;
+    const char *cekv_path;
+    const char *idsm_path;
+    int   idsm_kv_only;
 } mt_cli_args;
 
 void mt_args_default(mt_cli_args *a);
