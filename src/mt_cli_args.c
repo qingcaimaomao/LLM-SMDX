@@ -25,8 +25,8 @@ void mt_args_default(mt_cli_args *a){
     a->prefill_batch = 0;
     a->think        = 0;
     a->http         = 0;
-    a->rr_bits      = 5;
-    a->rr_ffn       = 5;
+    a->rr_bits      = 0;
+    a->rr_ffn       = 0;
     a->w4           = 0;
     a->q4l          = -1;
     a->cand         = 0;

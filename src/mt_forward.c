@@ -757,11 +757,8 @@ void mt_forward_prerepack(mt_gguf_file *f){
         free(order); free(wbytes);
     }
 #endif
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    return;
-#else
     int mode = mt_q5r_mode();
-    if(mode == 0 && !mt_rr_ffn_on() && !mt_dx4r_on()) return;
+    if(mode == 0 && !mt_rr_ffn_on() && !mt_w4_mode() && !mt_dx4r_on()) return;
     if(mode == 3 || mt_dx4r_on()){
         struct timespec d0, d1; clock_gettime(CLOCK_MONOTONIC, &d0);
         size_t db = 0; int dn = 0;
@@ -856,7 +853,6 @@ void mt_forward_prerepack(mt_gguf_file *f){
         mt_log_emit("[q4r] requant rms min/avg/max = %.2f%% / %.2f%% / %.2f%% (%d tensors, -dev 看逐个)\n",
                     g_rr_min, g_rr_sum / g_rr_n, g_rr_max, g_rr_n);
     (void)total;
-#endif
 }
 
 static int mt_q5r_emb(void){
@@ -876,9 +872,6 @@ static int mt_w4_mode(void){
         const char *e = getenv("MT_W4");
         int m = e ? atoi(e) : 0;
         if(m < 0 || m > 2) m = 0;
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-        m = 0;
-#endif
         v = m;
         if(v > 0) mt_log_emit("[w4] mode=%d (%s) int4 4-row\n", v, v == 1 ? "ffn" : "all");
     }
@@ -957,7 +950,10 @@ static int mt_q5r_mode(void){
 #endif
                     , mt_arm_hw_dotprod());
 #else
-        m = 0;
+        if(!e) m = 0;
+        if(m > 0)
+            mt_log_emit("[q5r] mode=%d (%s) kernel=x86\n", m,
+                        m == 3 ? "int4 4-row" : (m == 4 ? "q5_0 4-row" : (m == 2 ? "int8 4-row" : (m == 1 ? "int8 row" : "original q5_0"))));
 #endif
     }
     return m;
@@ -968,9 +964,6 @@ static int mt_q5r_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int co
     if(out_qs) *out_qs = NULL;
     if(out_d)  *out_d  = NULL;
     if(out_row) *out_row = 0;
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    (void)f;(void)ti;(void)rows;(void)cols; return -1;
-#else
     int mode = mt_q5r_mode();
     if(mode != 1 || !ti || ti->type != MT_GGML_TYPE_Q5_0 || mt_q5r_skip(ti)) return -1;
     if(mt_w4_wants(ti)) return -1;
@@ -1035,16 +1028,13 @@ static int mt_q5r_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int co
            (double)total / (1024.0 * 1024.0));
     *out_qs = qs; *out_d = ds; *out_row = row_bytes;
     return 0;
-#endif
+
 }
 
 static int mt_q5r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int cols,
                        const uint8_t **out_blob, size_t *out_group){
     if(out_blob) *out_blob = NULL;
     if(out_group) *out_group = 0;
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    (void)f;(void)ti;(void)rows;(void)cols; return -1;
-#else
     int mode = mt_q5r_mode();
     if(mode != 2 || !ti || ti->type != MT_GGML_TYPE_Q5_0 || mt_q5r_skip(ti)) return -1;
     if(mt_w4_wants(ti)) return -1;
@@ -1107,16 +1097,13 @@ static int mt_q5r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
            (double)total / (1024.0 * 1024.0));
     *out_blob = blob; *out_group = group;
     return 0;
-#endif
+
 }
 
 static int mt_q5n4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int cols,
                        const uint8_t **out_blob, size_t *out_group){
     if(out_blob) *out_blob = NULL;
     if(out_group) *out_group = 0;
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    (void)f;(void)ti;(void)rows;(void)cols; return -1;
-#else
     int mode = mt_q5r_mode();
     if(mode != 4 || !ti || ti->type != MT_GGML_TYPE_Q5_0 || mt_q5r_skip(ti)) return -1;
     if(mt_w4_wants(ti)) return -1;
@@ -1179,7 +1166,7 @@ static int mt_q5n4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
            (double)total / (1024.0 * 1024.0));
     *out_blob = blob; *out_group = group;
     return 0;
-#endif
+
 }
 
 typedef struct { const uint8_t *src; size_t src_row; uint8_t *blob; size_t group;
@@ -1237,9 +1224,6 @@ static int mt_ffn4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
                        const uint8_t **out_blob, size_t *out_group){
     if(out_blob) *out_blob = NULL;
     if(out_group) *out_group = 0;
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    (void)f;(void)ti;(void)rows;(void)cols; return -1;
-#else
     if(!mt_rr_ffn_on() || !ti || ti->type != MT_GGML_TYPE_Q6_K) return -1;
     if(mt_w4_wants(ti)) return -1;
     if(rows <= 0 || cols <= 0 || (cols % 32) || (rows % 4)) return -1;
@@ -1263,7 +1247,7 @@ static int mt_ffn4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
     ti->q5r_cache = dst; ti->q5r_bytes = total;
     *out_blob = dst; *out_group = group;
     return 0;
-#endif
+
 }
 
 static int mt_w4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int cols,
@@ -1333,6 +1317,11 @@ static int mt_dx4r_skip(const mt_gguf_tensor_info *ti){
     if(strstr(ti->name, "attn")) return 1;
     return 0;
 }
+#else
+static int mt_dx4r_on(void){ return 0; }
+static int mt_dx4r_attn_on(void){ return 0; }
+static double mt_dx4r_maxrms(void){ return 0.0; }
+static int mt_dx4r_skip(const mt_gguf_tensor_info *ti){ (void)ti; return 1; }
 #endif
 
 static int mt_dx4r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int cols,
@@ -1382,9 +1371,6 @@ static int mt_q4r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
                        const uint8_t **out_blob, size_t *out_group){
     if(out_blob) *out_blob = NULL;
     if(out_group) *out_group = 0;
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    (void)f;(void)ti;(void)rows;(void)cols; return -1;
-#else
     if(mt_q5r_mode() != 3 || !ti || ti->type != MT_GGML_TYPE_Q5_0 || mt_q5r_skip(ti)) return -1;
     if(mt_w4_wants(ti)) return -1;
     if(rows <= 0 || cols <= 0 || (cols % 32)) return -1;
@@ -1466,7 +1452,7 @@ static int mt_q4r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int c
            (double)total / (1024.0 * 1024.0));
     *out_blob = blob; *out_group = group;
     return 0;
-#endif
+
 }
 
 int mt_forward_set_q5r_mode(int m){

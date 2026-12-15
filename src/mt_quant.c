@@ -2055,6 +2055,22 @@ float mt_dot_q5r_q8_0(const int8_t *w, const uint16_t *dw,
 #endif
     return vaddvq_f32(facc);
 }
+#else
+float mt_dot_q5r_q8_0(const int8_t *w, const uint16_t *dw,
+                      const block_q8_0 *a, const float *ad, int nb){
+#if defined(__x86_64__) || defined(__i386__)
+    if(mt_x86_avx2()) return mt_dot_q5r_q8_0_avx2(w, dw, a, ad, nb);
+#endif
+    float acc = 0.f;
+    for(int i = 0; i < nb; i++){
+        const int8_t *wp = w + (size_t)i * 32;
+        const int8_t *ap = a[i].qs;
+        int sum = 0;
+        for(int j = 0; j < 32; j++) sum += (int)wp[j] * (int)ap[j];
+        acc += fp16_to_fp32(dw[i]) * ad[i] * (float)sum;
+    }
+    return acc;
+}
 #endif
 
 #if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
@@ -2170,6 +2186,9 @@ void mt_dot_q5n4_q8_0(const uint8_t *w4, const block_q8_0 *a, const float *ad,
 void mt_dot_q5n4_q8_0_b4(const uint8_t *w4, const block_q8_0 *a, const float *ad,
                          int nb, int astride, float out[4][4]){
 #if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
+#if defined(__x86_64__) || defined(__i386__)
+    if(mt_x86_avx2()){ mt_dot_q5n4_q8_0_b4_avx2(w4, a, ad, nb, astride, out); return; }
+#endif
     for(int t = 0; t < 4; t++)
         mt_dot_q5n4_q8_0(w4, a + (size_t)t * astride, ad + (size_t)t * astride, nb, out[t]);
 #else
@@ -2229,6 +2248,9 @@ void mt_dot_q5n4_q8_0_b4(const uint8_t *w4, const block_q8_0 *a, const float *ad
 void mt_dot_q5n4_q8_0(const uint8_t *w4, const block_q8_0 *a, const float *ad,
                       int nb, float *out4){
 #if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
+#if defined(__x86_64__) || defined(__i386__)
+    if(mt_x86_avx2()){ mt_dot_q5n4_q8_0_avx2(w4, a, ad, nb, out4); return; }
+#endif
     float s[4] = {0.f,0.f,0.f,0.f};
     for(int i = 0; i < nb; i++){
         for(int r = 0; r < 4; r++){
@@ -2388,20 +2410,28 @@ void mt_dot_q5r4_q8_0(const uint8_t *w4, const block_q8_0 *a, const float *ad,
     out4[2] = vaddvq_f32(f2);
     out4[3] = vaddvq_f32(f3);
 }
+#else
+void mt_dot_q5r4_q8_0(const uint8_t *w4, const block_q8_0 *a, const float *ad,
+                      int nb, float *out4){
+#if defined(__x86_64__) || defined(__i386__)
+    if(mt_x86_avx2()){ mt_dot_q5r4_q8_0_avx2(w4, a, ad, nb, out4); return; }
+#endif
+    float f[4] = {0.f, 0.f, 0.f, 0.f};
+    for(int i = 0; i < nb; i++){
+        const uint8_t *b = w4 + (size_t)i * MT_Q5R4_BLK;
+        for(int r = 0; r < 4; r++){
+            const int8_t *wp = (const int8_t *)(b + r * 32);
+            int sum = 0;
+            for(int j = 0; j < 32; j++) sum += (int)wp[j] * (int)a[i].qs[j];
+            uint16_t d; memcpy(&d, b + 128 + r * 2, 2);
+            f[r] += fp16_to_fp32(d) * ad[i] * (float)sum;
+        }
+    }
+    out4[0] = f[0]; out4[1] = f[1]; out4[2] = f[2]; out4[3] = f[3];
+}
 #endif
 
 #define MT_Q4R4_BLK (64 + 8)
-
-static void mt_q5_0_block_to_f32(const uint8_t *p, float *v){
-    uint16_t dh; memcpy(&dh, p, 2);
-    const float d = fp16_to_fp32(dh);
-    const uint8_t *qh = p + 2, *qs = p + 6;
-    for(int j = 0; j < 32; j++){
-        int lo = (j < 16) ? (qs[j] & 0x0F) : (qs[j-16] >> 4);
-        int hi = (qh[j >> 3] >> (j & 7)) & 1;
-        v[j] = d * (float)((lo | (hi << 4)) - 16);
-    }
-}
 
 void mt_repack_f32_4rows_4bit(const float *w0, const float *w1,
                               const float *w2, const float *w3,
@@ -2461,7 +2491,7 @@ void mt_repack_f32_4rows_4bit(const float *w0, const float *w1,
 void mt_repack_q5_0_4rows_4bit(const void *s0, const void *s1, const void *s2, const void *s3,
                                uint8_t *dst, int nblk){
     const void *src[4] = { s0, s1, s2, s3 };
-    int u[32], si[32];
+    int u[32];
     for(int b = 0; b < nblk; b++){
         uint16_t *d4 = (uint16_t*)(dst + 64);
         for(int r = 0; r < 4; r++){
@@ -2489,7 +2519,6 @@ void mt_repack_q5_0_4rows_4bit(const void *s0, const void *s1, const void *s2, c
                     for(int j = 0; j < 32; j++){
                         int s = (int)lrintf((float)u[j] * k);
                         if(s < -8) s = -8; else if(s > 7) s = 7;
-                        si[j] = s;
                         num += (long)u[j] * s; den += (long)s * s;
                     }
                     if(den == 0 || num == 0) break;
@@ -2591,6 +2620,28 @@ void mt_dot_q4r4_q8_0(const uint8_t *w4, const block_q8_0 *a, const float *ad,
     out4[2] = vaddvq_f32(f2);
     out4[3] = vaddvq_f32(f3);
 }
+#else
+void mt_dot_q4r4_q8_0(const uint8_t *w4, const block_q8_0 *a, const float *ad,
+                      int nb, float *out4){
+#if defined(__x86_64__) || defined(__i386__)
+    if(mt_x86_avx2()){ mt_dot_q4r4_q8_0_avx2(w4, a, ad, nb, out4); return; }
+#endif
+    float f[4] = {0.f, 0.f, 0.f, 0.f};
+    for(int i = 0; i < nb; i++){
+        const uint8_t *b = w4 + (size_t)i * MT_Q4R4_BLK;
+        for(int r = 0; r < 4; r++){
+            const uint8_t *q = b + r * 16;
+            int sum = 0;
+            for(int j = 0; j < 32; j++){
+                int nb2 = (j & 1) ? (int)(q[j >> 1] >> 4) : (int)(q[j >> 1] & 0x0F);
+                sum += (nb2 - 8) * (int)a[i].qs[j];
+            }
+            uint16_t d; memcpy(&d, b + 64 + r * 2, 2);
+            f[r] += fp16_to_fp32(d) * ad[i] * (float)sum;
+        }
+    }
+    out4[0] = f[0]; out4[1] = f[1]; out4[2] = f[2]; out4[3] = f[3];
+}
 #endif
 
 #if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
@@ -2645,6 +2696,15 @@ void mt_dot_q4r4_q8_0_b4(const uint8_t *w4, const block_q8_0 *a, const float *ad
         w4 += MT_Q4R4_BLK;
     }
     for(int t = 0; t < 4; t++) for(int k = 0; k < 4; k++) out[t][k] = vaddvq_f32(f[t][k]);
+}
+#else
+void mt_dot_q4r4_q8_0_b4(const uint8_t *w4, const block_q8_0 *a, const float *ad,
+                         int nb, int astride, float out[4][4]){
+#if defined(__x86_64__) || defined(__i386__)
+    if(mt_x86_avx2()){ mt_dot_q4r4_q8_0_b4_avx2(w4, a, ad, nb, astride, out); return; }
+#endif
+    for(int t = 0; t < 4; t++)
+        mt_dot_q4r4_q8_0(w4, a + (size_t)t * astride, ad + (size_t)t * astride, nb, out[t]);
 }
 #endif
 

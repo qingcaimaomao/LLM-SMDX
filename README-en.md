@@ -136,7 +136,7 @@ Test conditions:
 Mobile ARM64, 8-core homogeneous A53/A55, P60 processor, no dotprod, no i8mm:
 - 30.7 tok/s peak, with `-Rr 4bit -Rrffn 4bit`
 - 23.7 tok/s with only `-Rr 4bit` enabled; 4-bit record
-- 18.7 tok/s; other runs fell between 16 and 18
+- 19.76 tok/s; other runs fell between 17 and 19
 - llama.cpp `-t 4`: Prompt 23.8 to 26.0 t/s, Gen 12.3 to 12.6 tok/s
 
 x86 / AMD EPYC 9K65 192 / 4 cores / 8 GB RAM

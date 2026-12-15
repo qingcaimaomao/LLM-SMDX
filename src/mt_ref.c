@@ -343,7 +343,6 @@ float vec_dot_dispatch(const uint8_t *row, unsigned type,
 static void *mt_mv_worker(void *p){
     mt_mv_task *t = p;
     if(t->gfn){ t->gfn(t->gctx, 0, t->gbegin, t->gend); return NULL; }
-#if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
     if(t->q5r4){
         const int qnblk = t->cols / 32;
         for(int g = t->row_start; g < t->row_end; g++){
@@ -370,7 +369,6 @@ static void *mt_mv_worker(void *p){
         }
         return NULL;
     }
-#endif
     if(t->a_k || t->a_0){
 
         int nblk = t->cols / t->blck;
@@ -1535,9 +1533,6 @@ static int mt_matvec_iq_fallback(const void *W, unsigned type,
 
 static int mt_ref_matvec_4row(const void *blob, size_t group_bytes,
                               const float *x, float *y, int rows, int cols, int int4){
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    (void)blob;(void)group_bytes;(void)x;(void)y;(void)rows;(void)cols; return -1;
-#else
     if(cols % 32 || (rows % 4)) return -1;
     int nblk = cols / 32;
     static __thread block_q8_0 *c_a = NULL; static __thread float *c_ad = NULL; static __thread int c_n = 0;
@@ -1587,7 +1582,6 @@ static int mt_ref_matvec_4row(const void *blob, size_t group_bytes,
     clock_gettime(CLOCK_MONOTONIC, &_q1);
     g_t_mv += (_q1.tv_sec - _q0.tv_sec) * 1e3 + (_q1.tv_nsec - _q0.tv_nsec) / 1e6;
     return 0;
-#endif
 }
 
 int mt_ref_matvec_q5r4(const void *blob, size_t group_bytes,
@@ -1607,9 +1601,6 @@ int mt_ref_matvec_q5n4(const void *blob, size_t group_bytes,
 
 int mt_ref_matvec_q5r(const int8_t *qs, const uint16_t *dw, size_t row_bytes,
                       const float *x, float *y, int rows, int cols){
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    (void)qs;(void)dw;(void)row_bytes;(void)x;(void)y;(void)rows;(void)cols; return -1;
-#else
     if(cols % 32) return -1;
     int nblk = cols / 32;
     static __thread block_q8_0 *c_a = NULL; static __thread float *c_ad = NULL; static __thread int c_n = 0;
@@ -1655,7 +1646,6 @@ int mt_ref_matvec_q5r(const int8_t *qs, const uint16_t *dw, size_t row_bytes,
     clock_gettime(CLOCK_MONOTONIC, &_q1);
     g_t_mv += (_q1.tv_sec - _q0.tv_sec) * 1e3 + (_q1.tv_nsec - _q0.tv_nsec) / 1e6;
     return 0;
-#endif
 }
 
 static int mt_q8_mv_k16(const void *W, const void *a0, float *y, int rows, int nblk, int tsz);
@@ -2812,7 +2802,6 @@ int mt_ref_matmul_blk(const void *W, unsigned type, const float *X, float *Y,
     return 0;
 }
 
-#if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
 typedef struct {
     const uint8_t    *blob; size_t group;
     const block_q8_0 *a; const float *ad; int astride;
@@ -2845,7 +2834,6 @@ static void mt_i4mm_range(void *ctx, int tid, int g0, int g1){
         }
     }
 }
-#endif /* !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR) -- int4 path is ARM NEON only */
 
 #if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
 typedef struct {
@@ -2933,7 +2921,6 @@ int mt_ref_matmul_q5_0_t8(const void *W, const float *X, float *Y,
 #endif
 }
 
-#if defined(__ARM_NEON) && !defined(MT_FORCE_SCALAR)
 typedef struct {
     const uint8_t *blob; size_t group;
     const block_q8_0 *a; const float *ad; int astride;
@@ -2966,13 +2953,9 @@ static void mt_q5n4mm_range(void *ctx, int tid, int g0, int g1){
         }
     }
 }
-#endif
 
 int mt_ref_matmul_q5n4(const void *blob, size_t group_bytes, const float *X, float *Y,
                        int batch, int rows, int cols){
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    (void)blob;(void)group_bytes;(void)X;(void)Y;(void)batch;(void)rows;(void)cols; return -1;
-#else
     if(!blob || batch <= 0 || rows <= 0 || cols <= 0) return -1;
     if(cols % 32 || rows % 4) return -1;
     int nblk = cols / 32;
@@ -3017,14 +3000,10 @@ int mt_ref_matmul_q5n4(const void *blob, size_t group_bytes, const float *X, flo
     g_t_mv += (_q1.tv_sec - _q0.tv_sec) * 1e3 + (_q1.tv_nsec - _q0.tv_nsec) / 1e6;
     free(a); free(ad);
     return 0;
-#endif
 }
 
 int mt_ref_matmul_int4(const void *blob, size_t group_bytes, const float *X, float *Y,
                        int batch, int rows, int cols){
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-    (void)blob;(void)group_bytes;(void)X;(void)Y;(void)batch;(void)rows;(void)cols; return -1;
-#else
     if(!blob || batch <= 0 || rows <= 0 || cols <= 0) return -1;
     if(cols % 32 || rows % 4) return -1;
     int nblk = cols / 32;
@@ -3068,7 +3047,6 @@ int mt_ref_matmul_int4(const void *blob, size_t group_bytes, const float *X, flo
     g_t_mv += (_q1.tv_sec - _q0.tv_sec) * 1e3 + (_q1.tv_nsec - _q0.tv_nsec) / 1e6;
     free(a); free(ad);
     return 0;
-#endif
 }
 
 static void mt_mm_slice_fn(void *ctx, int tid, int begin, int end);

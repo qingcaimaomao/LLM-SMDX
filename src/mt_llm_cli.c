@@ -490,9 +490,8 @@ int main(int argc, char **argv){
 
     if(a.rr_ffn == 4){
         setenv("MT_RR_FFN", "1", 1);
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-        fprintf(stderr, "note: -Rrffn 4bit only applies to the ARM NEON repack path; ignored here\n");
-#endif
+    } else if(a.rr_ffn == 5){
+        setenv("MT_RR_FFN", "0", 1);
     }
     if(a.rq_x8){
         setenv("MT_X8", "1", 1);
@@ -502,15 +501,11 @@ int main(int argc, char **argv){
     }
     if(a.rr_bits == 4){
         setenv("MT_Q5R", "3", 1);
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-        fprintf(stderr, "note: -Rr 4bit only applies to the ARM NEON repack path; ignored here\n");
-#endif
+    } else if(a.rr_bits == 5){
+        setenv("MT_Q5R", "4", 1);
     }
     if(a.w4 > 0){
         setenv("MT_W4", a.w4 == 1 ? "1" : "2", 1);
-#if !defined(__ARM_NEON) || defined(MT_FORCE_SCALAR)
-        fprintf(stderr, "note: -Rw only applies to the ARM NEON repack path; ignored here\n");
-#endif
     }
 
     mt_forward_deq_cache_clear();

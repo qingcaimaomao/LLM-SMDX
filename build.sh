@@ -512,14 +512,14 @@ $CC $COMMON_OBJS $CLI_OBJS $(obj_of src/mt_cekv.c) $(obj_of src/mt_idsm.c) $(obj
 $CC $COMMON_OBJS $(obj_of src/mt_http.c) $(obj_of src/mt_prefix.c) $(obj_of src/mt_cekv.c) $(obj_of src/mt_idsm.c) -o build/llm-smdx-http \
     -lm -pthread -ldl $GPU_LIBS $RPA $EXPORT $LDFLAGS || die "failed to build llm-smdx-http"
 
-$CC $COMMON_OBJS $(obj_of src/mt_completion.c) -o build/llm-smdx-completion \
+$CC $COMMON_OBJS $(obj_of src/mt_completion.c) $(obj_of src/mt_cekv.c) $(obj_of src/mt_idsm.c) -o build/llm-smdx-completion \
     -lm -pthread -ldl $GPU_LIBS $RPA $EXPORT $LDFLAGS || die "failed to build llm-smdx-completion"
 
-MTMD_OBJS="$(obj_of src/mt_mtmd_tool.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
+MTMD_OBJS="$(obj_of src/mt_mtmd_tool.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c) $(obj_of src/mt_simd_x86.c)"
 $CC $MTMD_OBJS -o build/llm-smdx-mtmd -lm $LDFLAGS >/dev/null 2>&1 \
     || die "failed to build llm-smdx-mtmd"
 
-WEIGHT_OBJS="$(obj_of src/mt_weight.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c)"
+WEIGHT_OBJS="$(obj_of src/mt_weight.c) $(obj_of src/mt_mtmd.c) $(obj_of src/mt_gguf.c) $(obj_of src/mt_quant.c) $(obj_of src/mt_quantize.c) $(obj_of src/mt_log.c) $(obj_of src/mt_dx.c) $(obj_of src/mt_simd_x86.c)"
 $CC $WEIGHT_OBJS -o build/llm-smdx-weight -lm $LDFLAGS \
     >/dev/null 2>&1 || die "failed to build llm-smdx-weight"
 

@@ -81,7 +81,7 @@ static void set_scale_min_k4(int j, uint8_t *q, uint8_t d, uint8_t m){
 #define MT_Q4K_AVX2 __attribute__((target("avx2,f16c,fma")))
 static int mt_q4k_has_avx2(void){
     static int c = -1;
-    if(c < 0) c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") ? 1 : 0;
+    if(c < 0) c = __builtin_cpu_supports("avx2") ? 1 : 0;
     return c;
 }
 MT_Q4K_AVX2 static float q4k_hmin(__m256 v){

@@ -136,7 +136,7 @@ HTTP 服务
 手机 ARM64，8 核 A53/A55 同构，P60处理器，无 dotprod 无 i8mm
 - 30.7 tok/s极限，-Rr 4bit -Rrffn 4bit
 - 23.7 tok/s，只开 -Rr 4bit，4bit记录
-- 18.7 tok/s，其他多次落在 16 到 18
+- 19.76 tok/s，其他多次落在 17 到 19
 - llama.cpp -t 4，Prompt 23.8 到 26.0 t/s，Gen 12.3 到 12.6 tok/s
 
 X86 / AMD EPYC 9K65 192 / 4核 / 8GB内存

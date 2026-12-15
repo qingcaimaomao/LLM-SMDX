@@ -232,6 +232,7 @@ float mt_vec_dot_q4_0_q8_0_packed(const uint8_t *qs, const uint16_t *d,
 float mt_vec_dot_q4_0_q8_0_neon(const block_q4_0 *w, const block_q8_0 *a, int nb);
 float mt_vec_dot_q5_0_q8_0_neon(const block_q5_0 *w, const block_q8_0 *a, int nb);
 float mt_vec_dot_q8_0_q8_0_neon(const block_q8_0 *w, const block_q8_0 *a, int nb);
+#endif
 void  mt_repack_q5_0_row(const void *src, int8_t *dst_qs, uint16_t *dst_d, int nblk);
 float mt_dot_q5r_q8_0(const int8_t *w, const uint16_t *dw,
                       const block_q8_0 *a, const float *ad, int nb);
@@ -255,7 +256,6 @@ void  mt_dot_q4r4_q8_0_b4(const uint8_t *w4, const block_q8_0 *a, const float *a
                           int nb, int astride, float out[4][4]);
 void  mt_dot_q5r4_q8_0(const uint8_t *w4, const block_q8_0 *a, const float *ad,
                        int nb, float *out4);
-#endif
 /* 4-row repack kernels: implementations in mt_quant.c are built on all
    platforms; declarations must stay outside the ARM-only block above so
    x86 builds can see them (fixes clang implicit-declaration errors). */
@@ -314,6 +314,18 @@ float mt_vec_dot_q6_K_q8_K_avx2(const block_q6_K *w, const block_q8_K *a, int nb
 float mt_vec_dot_q8_0_q8_0_avx2(const block_q8_0 *w, const block_q8_0 *a, int nb);
 float mt_vec_dot_q4_0_q8_0_avx2(const block_q4_0 *w, const block_q8_0 *a, int nb);
 float mt_vec_dot_q5_0_q8_0_avx2(const block_q5_0 *w, const block_q8_0 *a, int nb);
+float mt_dot_q5r_q8_0_avx2(const int8_t *w, const uint16_t *dw,
+                           const block_q8_0 *a, const float *ad, int nb);
+void  mt_dot_q5r4_q8_0_avx2(const uint8_t *w4, const block_q8_0 *a, const float *ad,
+                            int nb, float *out4);
+void  mt_dot_q4r4_q8_0_avx2(const uint8_t *w4, const block_q8_0 *a, const float *ad,
+                            int nb, float *out4);
+void  mt_dot_q4r4_q8_0_b4_avx2(const uint8_t *w4, const block_q8_0 *a, const float *ad,
+                               int nb, int astride, float out[4][4]);
+void  mt_dot_q5n4_q8_0_avx2(const uint8_t *w4, const block_q8_0 *a, const float *ad,
+                            int nb, float *out4);
+void  mt_dot_q5n4_q8_0_b4_avx2(const uint8_t *w4, const block_q8_0 *a, const float *ad,
+                               int nb, int astride, float out[4][4]);
 float mt_dot_f32_avx2(const float *a, const float *b, int n);
 float mt_dot_f32_neon(const float *a, const float *b, int n);
 int   mt_arm_hw_dotprod(void);
