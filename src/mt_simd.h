@@ -2,7 +2,7 @@
 #define MT_SIMD_H
 #include <stdint.h>
 
- 
+/* 大事化小 小事跳楼 */
 
 #if defined(__AVX2__) && !defined(MT_FORCE_SCALAR)
 #include <immintrin.h>

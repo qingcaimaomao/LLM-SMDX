@@ -2,6 +2,9 @@
 
 #include <stdio.h>
 
+/* 我为何做梦都离不开学校 */
+/* 我为什么在梦里都会被打骂 */
+/* 去他妈的世界 */
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>

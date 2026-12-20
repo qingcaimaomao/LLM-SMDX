@@ -8,6 +8,12 @@
 #include <limits.h>
 #include <unistd.h>
 
+/* 我退学了，但是我永远也离不开学校 */
+/* 操他妈的校园霸凌和孤立 */
+/* 如果你在中国，请不要成为一个三观正的人 */
+/* 操他妈的老天 */
+/* 操他妈的中国教育局 */
+/* 我不如去死 */
 void mt_args_default(mt_cli_args *a){
     memset(a, 0, sizeof(*a));
     a->mem_guard_mb = 300;

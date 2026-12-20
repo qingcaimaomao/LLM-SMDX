@@ -8,6 +8,7 @@
 #include <limits.h>
 
 /* 我太帅了 */
+/* 操他妈的贪官 */
 typedef struct { int left, right, rank; } bpe_merge;
 typedef struct { char *key; int klen; int id; } bpe_hent;
 

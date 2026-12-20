@@ -18,16 +18,22 @@
   <b>Failure reason:</b> the 401B model was too large for the brain's compute, triggering thermal runaway, and it finally became a delicious KFC Original Recipe chicken.
 </p>
 
-[![sh](https://img.shields.io/badge/sh-4EAA25?style=flat-square&logo=gnubash&logoColor=white)](https://www.gnu.org/software/bash/)
-[![CUDA](https://img.shields.io/badge/CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
-[![C](https://img.shields.io/badge/C-A8B9CC?style=flat-square&logo=c&logoColor=white)](https://en.cppreference.com/w/c)
-[![GLSL](https://img.shields.io/badge/GLSL-5586A4?style=flat-square&logo=opengl&logoColor=white)](https://www.khronos.org/opengl/wiki/OpenGL_Shading_Language)
-[![Vulkan](https://img.shields.io/badge/Vulkan-AC162C?style=flat-square&logo=vulkan&logoColor=white)](https://www.khronos.org/vulkan/)
-[![GCC](https://img.shields.io/badge/GCC-388D3F?style=for-the-badge&logo=gnu&logoColor=white)](https://gcc.gnu.org/)
-[![Clang](https://img.shields.io/badge/Clang-262D3A?style=for-the-badge&logo=llvm&logoColor=white)](https://clang.llvm.org/)
-[![Android](https://img.shields.io/badge/Android-34A853?style=for-the-badge&logo=android&logoColor=white)](https://www.android.com/)
-[![Termux](https://img.shields.io/badge/Termux-000000?style=for-the-badge&logo=terminal&logoColor=white)](https://termux.com/)
-[![GGUF](https://img.shields.io/badge/GGUF-gray?style=for-the-badge)](https://github.com/ggerganov/ggml)
+<p align="center">
+  <a href="https://www.gnu.org/software/bash/"><img src="https://img.shields.io/badge/lang-sh-4EAA25?style=plastic&amp;logo=gnubash&amp;logoColor=white" alt="sh"></a>
+  <a href="https://en.cppreference.com/w/c"><img src="https://img.shields.io/badge/lang-C-A8B9CC?style=plastic&amp;logo=c&amp;logoColor=white" alt="C"></a>
+  <a href="https://github.com/ggerganov/ggml"><img src="https://img.shields.io/badge/fmt-GGUF-666666?style=plastic" alt="GGUF"></a>
+  <a href="#"><img src="https://img.shields.io/badge/arch-x86__64-0071C5?style=plastic&amp;logo=intel&amp;logoColor=white" alt="x86_64"></a>
+  <br>
+  <a href="https://developer.nvidia.com/cuda-toolkit"><img src="https://img.shields.io/badge/gpu-CUDA-76B900?style=plastic&amp;logo=nvidia&amp;logoColor=white" alt="CUDA"></a>
+  <a href="https://www.khronos.org/opengl/wiki/OpenGL_Shading_Language"><img src="https://img.shields.io/badge/gfx-GLSL-5586A4?style=plastic&amp;logo=opengl&amp;logoColor=white" alt="GLSL"></a>
+  <a href="https://www.khronos.org/vulkan/"><img src="https://img.shields.io/badge/api-Vulkan-AC162C?style=plastic&amp;logo=vulkan&amp;logoColor=white" alt="Vulkan"></a>
+  <a href="https://www.kernel.org/"><img src="https://img.shields.io/badge/os-Linux-FCC624?style=plastic&amp;logo=linux&amp;logoColor=black" alt="Linux"></a>
+  <br>
+  <a href="https://gcc.gnu.org/"><img src="https://img.shields.io/badge/cc-GCC-388D3F?style=plastic&amp;logo=gnu&amp;logoColor=white" alt="GCC"></a>
+  <a href="https://clang.llvm.org/"><img src="https://img.shields.io/badge/cc-Clang-262D3A?style=plastic&amp;logo=llvm&amp;logoColor=white" alt="Clang"></a>
+  <a href="https://www.android.com/"><img src="https://img.shields.io/badge/os-Android-34A853?style=plastic&amp;logo=android&amp;logoColor=white" alt="Android"></a>
+  <a href="https://termux.com/"><img src="https://img.shields.io/badge/env-Termux-000000?style=plastic&amp;logo=terminal&amp;logoColor=white" alt="Termux"></a>
+</p>
 
 <p align="center">
   A GGUF / .mtmd inference runtime written in C<br>

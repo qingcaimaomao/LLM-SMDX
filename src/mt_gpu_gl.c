@@ -7,7 +7,7 @@
 #include <EGL/eglext.h>
 #include <stdarg.h>
 
- 
+/* 我为何活着 */
 #ifndef EGL_CONTEXT_MAJOR_VERSION
 #define EGL_CONTEXT_MAJOR_VERSION 0x3098
 #endif

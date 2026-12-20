@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <pthread.h>
 
+/* 我的精神状态像陈年狗屎 */
 /* 操他妈的傻逼老天给我这么痛苦的一生 */
 #define CEKV_MAGIC "MTCKV001"
 #define CEKV_HDR  4096
