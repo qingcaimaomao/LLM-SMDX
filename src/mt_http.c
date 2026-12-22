@@ -23,6 +23,7 @@
 #include "mt_sampler.h"
 #include "mt_ref.h"
 #include "mt_family.h"
+#include "mt_ccr.h"
 #include "mt_json.h"
 #include "mt_prefix.h"
 #include "mt_cekv.h"
@@ -42,7 +43,7 @@ static int   g_def_topk = 40;
 static float g_def_topp = 0.9f;
 
 static int *g_cache_ids = NULL;
-static int  g_cache_n = 0;
+static int  g_cache_n __attribute__((unused)) = 0;
 static mt_prefix *g_prefix = NULL;
 static int g_prefix_on = 1;
 static int g_prefix_nodes = 4096;
@@ -98,7 +99,7 @@ static int  utf8_cut(const char *b, int n);
 static int  send_chunk(int fd, const char *data, int len);
 static int  send_all(int fd, const char *buf, int len);
 
-static int gen_lock_acquire(void){
+static __attribute__((unused)) int gen_lock_acquire(void){
     static int tmo = -1;
     int t = __atomic_load_n(&tmo, __ATOMIC_RELAXED);
     if(t < 0){
@@ -116,7 +117,7 @@ static int gen_lock_acquire(void){
     return pthread_mutex_timedlock(&g_gen_lock, &ts) == 0 ? 0 : -1;
 }
 
-static void send_busy(int fd, int stream_started){
+static __attribute__((unused)) void send_busy(int fd, int stream_started){
     if(stream_started){
         /* SSE 头已经发出去了，改不了状态码，补一个 error 事件再关流 */
         static const char ev[] = "event: error\ndata: {\"error\":\"server busy: queue wait timed out\"}\n\n";
@@ -300,7 +301,7 @@ static void send_sse_error(int fd, const char *msg){
     send_all(fd, "0\r\n\r\n", 5);
 }
 
-#define BE_MAX 32
+#define BE_MAX 64
 
 typedef struct be_job {
     int kind;
@@ -318,7 +319,7 @@ static pthread_mutex_t be_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  be_go  = PTHREAD_COND_INITIALIZER;
 static be_job *be_head = NULL, *be_tail = NULL;
 static float *be_logits = NULL;
-static int be_max = BE_MAX;
+static int be_max = 32;
 static int be_n = 0;
 static int g_kv_type = MT_KV_F16;
 static pthread_mutex_t g_kernel_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1129,6 +1130,7 @@ static void *conn_main(void *p){
 }
 
 int main(int argc, char **argv){
+    mt_ccr_apply(argv[0]);
     const char *model = NULL;
     const char *host = "127.0.0.1";
     int port = 10250;
@@ -1277,15 +1279,23 @@ int main(int argc, char **argv){
         if(threads < 4) threads = 4;
     }
     mt_ref_set_threads(threads);
+    { const char *e = getenv("MT_BE_MAX");
+      if(e){
+          int v = atoi(e);
+          if(v < 1) v = 1;
+          if(v > BE_MAX) v = BE_MAX;
+          be_max = v;
+      }
+    }
 
     g_kv_type = kv_type;
     if(g_idsm_path){
         int nkv_layers = g_cfg.n_layers;
-        for(int l = 0; l < g_cfg.n_layers; l++) if(g_cfg.is_recr && g_cfg.is_recr[l]) nkv_layers--;
+        for(int l = 0; l < g_cfg.n_layers; l++) if(g_cfg.is_recr[l]) nkv_layers--;
         size_t rowb = (size_t)g_cfg.kv_dim * (size_t)mt_type_size((uint32_t)kv_type);
         size_t one_kv = (size_t)nkv_layers * (size_t)g_ctx * rowb * 2;
         size_t one_tmp = (size_t)g_ctx * (size_t)g_cfg.kv_dim * 2 * sizeof(float);
-        size_t need = (one_kv + one_tmp + 1024*1024) * BE_MAX
+        size_t need = (one_kv + one_tmp + 1024*1024) * be_max
                     + (size_t)be_max * g_cfg.vocab_size * sizeof(float)
                     + 32u*1024u*1024u;
         char ierr[256] = {0};

@@ -212,10 +212,3 @@ Refused, it falls back to the built-in chat loop.
 - `-ep-yes` auto-approve takeover
 - `-ep-no` refuse takeover; takeover packages are skipped at load
 
-## Reference examples
-
-Three under `ep/`:
-
-- `hello.sxep` pure shell, prints one line at startup
-- `examples/c-demo.sxep` C extension, reads threads/ctx config and logs it
-- `examples/tinyloop.sxep` takeover, draws its own `sxep>` prompt REPL

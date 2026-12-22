@@ -2,6 +2,13 @@
 #include <stdarg.h>
 #include <stdio.h>
 
+/* 
+claude:禁止中国用户使用
+ChatGPT:禁止中国用户使用
+Gemini:能登录上就给你用
+grok:为什么要禁止中国用户使用，我放个支付宝你不炸了
+I love grok
+ */
 int g_mt_verbose = 0;
 int g_mt_dev = 0;
 

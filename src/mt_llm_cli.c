@@ -61,6 +61,7 @@ AI纷扰乱心弦，执相求道隔万渊。
 #include "mt_ref.h"
 #include "mt_vision.h"
 #include "mt_image.h"
+#include "mt_ccr.h"
 #ifdef MT_PF_PROF
 extern double g_mm_ms;
 extern int    g_mm_prof;
@@ -466,11 +467,13 @@ static int mt_pic_patch(mt_gguf_file *f){
 
 int main(int argc, char **argv){
     mt_crash_dbg_install();
+    mt_ccr_apply(argv[0]);
     mt_cli_args a;
     if(mt_args_parse(argc, argv, &a)!=0){ mt_args_help(); return 1; }
-    if(a.q4l == 0) setenv("MT_DX_Q4L", "0", 1);
+    if(a.q4l == 0){ if(!getenv("MT_DX_Q4L")) setenv("MT_DX_Q4L", "0", 1); }
     else if(a.q4l == 1) setenv("MT_DX_Q4L", "1", 1);
     else if(a.q4l == 2) setenv("MT_DX_Q4L", "ffn", 1);
+    if(a.cand <= 0){ const char *e = getenv("MT_CAND"); if(e && e[0]) a.cand = atoi(e); }
     if(a.help){ mt_args_help(); return 0; }
     if(a.version){ printf("LLM-SMDX %s\n", MT_VERSION); return 0; }
     if(!a.no_ep) mt_ep_load_all("ep", &a);

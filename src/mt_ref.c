@@ -521,13 +521,13 @@ static int             g_nworkers = 0;
 static int             g_spin_max = 200000;
 static pthread_mutex_t g_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_pool_go = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t  g_pool_done = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_pool_done __attribute__((unused)) = PTHREAD_COND_INITIALIZER;
 static int             g_pool_epoch = 0;
-static int             g_pool_done_count = 0;
+static int             g_pool_done_count __attribute__((unused)) = 0;
 static int             g_pool_shutdown = 0;
 static mt_mv_task      g_slots[2][MT_MAX_WORKERS];
 static int             g_slot_buf = 0;
-static volatile int    g_pool_ack = 0;
+static volatile int    g_pool_ack __attribute__((unused)) = 0;
 static volatile int    g_wepoch[MT_MAX_WORKERS];
 static int             g_last_epoch = 0;
 static int             g_nslots = 0;
@@ -656,7 +656,7 @@ static void mt_bind_core(int is_big, int idx){
     syscall(SYS_sched_setaffinity, 0, sizeof(cpu_set_t), &s);
 #endif
 }
-static void mt_bind_self_big_core(void){ mt_bind_core(1, -1); }
+static __attribute__((unused)) void mt_bind_self_big_core(void){ mt_bind_core(1, -1); }
 
 static void *mt_worker_loop(void *p){
     mt_worker_arg *wa = (mt_worker_arg*)p;
@@ -947,13 +947,13 @@ static __attribute__((unused)) int mt_matvec_par_quant(const void *W, unsigned t
     int blck = mt_type_blck(type);
     int tsz  = mt_type_size(type);
     if(blck<=0 || tsz<=0 || cols%blck!=0) return -1;
-    struct timespec _q0, _q1; clock_gettime(CLOCK_MONOTONIC, &_q0);
+    struct timespec _q0; clock_gettime(CLOCK_MONOTONIC, &_q0);
     mt_pool_init(g_want_threads);
     int nt = g_want_threads;
     if(rows < nt * 128) nt = rows / 128;
     if(nt < 1) nt = 1;
     if(nt == 1){
-        mt_mv_task tk1 = {W,type,x,y,0,rows,cols,blck,tsz,1,NULL,NULL,NULL,NULL,0,0,0,0};
+        mt_mv_task tk1 = {W,type,x,y,0,rows,cols,blck,tsz,1,NULL,NULL,NULL,NULL,0,0,0,0,0,0,0,0,0,0,0};
         mt_mv_worker(&tk1);
         return 0;
     }
@@ -975,13 +975,13 @@ static __attribute__((unused)) int mt_matvec_par_quant(const void *W, unsigned t
 }
 
 static int mt_matvec_par_f32(const float *W, const float *x, float *y, int rows, int cols){
-    struct timespec _q0, _q1; clock_gettime(CLOCK_MONOTONIC, &_q0);
+    struct timespec _q0; clock_gettime(CLOCK_MONOTONIC, &_q0);
     mt_pool_init(g_want_threads);
     int nt = g_want_threads;
     if(rows < nt * 128) nt = rows / 128;
     if(nt < 1) nt = 1;
     if(nt == 1){
-        mt_mv_task tk1 = {W,0,x,y,0,rows,cols,1,4,0,NULL,NULL,NULL,NULL,0,0,0,0};
+        mt_mv_task tk1 = {W,0,x,y,0,rows,cols,1,4,0,NULL,NULL,NULL,NULL,0,0,0,0,0,0,0,0,0,0,0};
         mt_mv_worker(&tk1);
         return 0;
     }
@@ -1494,7 +1494,7 @@ static int mt_matvec_iq_fallback(const void *W, unsigned type,
         if(nt < 1) nt = 1;
         if(nt > g_nworkers + 1) nt = g_nworkers + 1;
         if(nt <= 1){
-            mt_mv_task tk1 = {W, type, x, y, 0, rows, cols, blck, tsz, 1, NULL, NULL, NULL, NULL, 0, 0, 0, 0};
+            mt_mv_task tk1 = {W, type, x, y, 0, rows, cols, blck, tsz, 1, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             mt_mv_worker(&tk1);
         } else {
             mt_mv_task tk[MT_MAX_WORKERS];
@@ -1502,7 +1502,7 @@ static int mt_matvec_iq_fallback(const void *W, unsigned type,
             mt_split_rows(rows, nt, cnts_);
             int start = 0;
             for(int i = 0; i < nt; i++){
-                tk[i] = (mt_mv_task){W, type, x, y, start, start+cnts_[i], cols, blck, tsz, 1, NULL, NULL, NULL, NULL, 0, 0, 0, 0};
+                tk[i] = (mt_mv_task){W, type, x, y, start, start+cnts_[i], cols, blck, tsz, 1, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
                 start += cnts_[i];
             }
             mt_pool_run(tk, nt);
@@ -1751,14 +1751,14 @@ static int mt_matvec_quant_q8(const void *W, unsigned type,
         if(mt_q8_mv_k16(W, a_0, y, rows, nblk8, tsz) == 0) return 0;
     }
 
-    struct timespec _q0, _q1; clock_gettime(CLOCK_MONOTONIC, &_q0);
+    struct timespec _q0; clock_gettime(CLOCK_MONOTONIC, &_q0);
     mt_pool_init(g_want_threads);
     int nt = g_want_threads;
     if(rows < nt * 128) nt = rows / 128;
     if(nt < 1) nt = 1;
 
     if(nt == 1){
-        mt_mv_task tk1 = {W, type, x, y, 0, rows, cols, blck, tsz, 1, a_k, a_0, NULL, NULL, 0, 0, 0, 0};
+        mt_mv_task tk1 = {W, type, x, y, 0, rows, cols, blck, tsz, 1, a_k, a_0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         tk1.row_stride = row_stride;
         mt_mv_worker(&tk1);
     } else {
@@ -1769,7 +1769,7 @@ static int mt_matvec_quant_q8(const void *W, unsigned type,
         int start = 0;
         for(int i=0;i<nt;i++){
             int cnt = cnts_[i];
-            tk[i] = (mt_mv_task){W, type, x, y, start, start+cnt, cols, blck, tsz, 1, a_k, a_0, NULL, NULL, 0, 0, 0, 0};
+            tk[i] = (mt_mv_task){W, type, x, y, start, start+cnt, cols, blck, tsz, 1, a_k, a_0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             tk[i].row_stride = row_stride;
             start += cnt;
         }
@@ -2035,7 +2035,7 @@ static mt_i8ent *mt_i8_get(const void *W, unsigned type, int rows, int cols){
        !mt_dx_is(type)) return NULL;
     int blck = mt_type_blck(type), tsz = mt_type_size(type);
     if(blck <= 0 || tsz <= 0 || cols % blck) return NULL;
-    if((size_t)rows * (size_t)cols > (size_t)96 * 1024 * 1024) return NULL;
+    if((size_t)rows * (size_t)cols > (size_t)200 * 1024 * 1024) return NULL;
     for(int i = 0; i < g_i8n; i++)
         if(g_i8[i].key == W && g_i8[i].type == type &&
            g_i8[i].rows == rows && g_i8[i].cols == cols) return &g_i8[i];
@@ -2127,7 +2127,36 @@ MT_I8_ATTR static void mt_i8_rows(const mt_i8ent *e, const mt_i8act *a, float *Y
             __m512i acc[4][4];
             for(int i = 0; i < 4; i++)
                 for(int t = 0; t < 4; t++) acc[i][t] = _mm512_setzero_si512();
-            for(int c = 0; c < cols; c += 64){
+            int c = 0;
+            for(; c + 128 <= cols; c += 128){
+                for(int cc = c; cc < c + 128; cc += 64){
+                __m512i y0 = _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 0) * cols + cc));
+                __m512i y1 = nt > 1 ? _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 1) * cols + cc)) : y0;
+                __m512i y2 = nt > 2 ? _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 2) * cols + cc)) : y0;
+                __m512i y3 = nt > 3 ? _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 3) * cols + cc)) : y0;
+                __m512i u0 = _mm512_loadu_si512((const void *)(w0 + cc));
+                __m512i u1 = _mm512_loadu_si512((const void *)(w1 + cc));
+                __m512i u2 = _mm512_loadu_si512((const void *)(w2 + cc));
+                __m512i u3 = _mm512_loadu_si512((const void *)(w3 + cc));
+                acc[0][0] = _mm512_dpbusd_epi32(acc[0][0], y0, u0);
+                acc[1][0] = _mm512_dpbusd_epi32(acc[1][0], y0, u1);
+                acc[2][0] = _mm512_dpbusd_epi32(acc[2][0], y0, u2);
+                acc[3][0] = _mm512_dpbusd_epi32(acc[3][0], y0, u3);
+                acc[0][1] = _mm512_dpbusd_epi32(acc[0][1], y1, u0);
+                acc[1][1] = _mm512_dpbusd_epi32(acc[1][1], y1, u1);
+                acc[2][1] = _mm512_dpbusd_epi32(acc[2][1], y1, u2);
+                acc[3][1] = _mm512_dpbusd_epi32(acc[3][1], y1, u3);
+                acc[0][2] = _mm512_dpbusd_epi32(acc[0][2], y2, u0);
+                acc[1][2] = _mm512_dpbusd_epi32(acc[1][2], y2, u1);
+                acc[2][2] = _mm512_dpbusd_epi32(acc[2][2], y2, u2);
+                acc[3][2] = _mm512_dpbusd_epi32(acc[3][2], y2, u3);
+                acc[0][3] = _mm512_dpbusd_epi32(acc[0][3], y3, u0);
+                acc[1][3] = _mm512_dpbusd_epi32(acc[1][3], y3, u1);
+                acc[2][3] = _mm512_dpbusd_epi32(acc[2][3], y3, u2);
+                acc[3][3] = _mm512_dpbusd_epi32(acc[3][3], y3, u3);
+                }
+            }
+            for(; c < cols; c += 64){
                 __m512i y0 = _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 0) * cols + c));
                 __m512i y1 = nt > 1 ? _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 1) * cols + c)) : y0;
                 __m512i y2 = nt > 2 ? _mm512_loadu_si512((const void *)(a->q + (size_t)(t0 + 2) * cols + c)) : y0;
@@ -2218,7 +2247,7 @@ static int mt_ref_matmul_i8(const void *W, unsigned type, const float *X, float 
     (void)W; (void)type; (void)X; (void)Y; (void)batch; (void)rows; (void)cols;
     return -1;
 #else
-    if(batch < 4 || (cols & 63) || rows < 4) return -1;
+    if(batch < 2 || (cols & 63) || rows < 4) return -1;
     mt_i8ent *e = mt_i8_get(W, type, rows, cols);
     if(!e) return -1;
     uint8_t *q = (uint8_t *)malloc((size_t)batch * (size_t)cols);
@@ -2279,7 +2308,7 @@ int mt_ref_matmul_i8_pair(const void *W1, const void *W2, unsigned type,
     (void)batch; (void)rows; (void)cols;
     return -1;
 #else
-    if(batch < 4 || (cols & 63) || rows < 4) return -1;
+    if(batch < 2 || (cols & 63) || rows < 4) return -1;
     mt_i8ent *e1 = mt_i8_get(W1, type, rows, cols);
     if(!e1) return -1;
     mt_i8ent *e2 = mt_i8_get(W2, type, rows, cols);
@@ -3084,7 +3113,7 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
         return 0;
     }
     if(cols % blck != 0) return -1;
-    if(batch >= 4 && mt_ref_matmul_i8(W, type, X, Y, batch, rows, cols) == 0) return 0;
+    if(batch >= 2 && mt_ref_matmul_i8(W, type, X, Y, batch, rows, cols) == 0) return 0;
     int nblk = cols / blck;
     if(nblk <= 0) return -1;
 
@@ -3214,7 +3243,7 @@ int mt_ref_matmul_multi(const mt_mm_job *jobs, int nj, const float *X, int batch
         int b = mt_type_blck(jobs[i].type);
         if(b != 32 && b != 256) return -1;
     }
-    if(batch >= 4){
+    if(batch >= 2){
         int i = 0;
         for(; i < nj; i++)
             if(mt_ref_matmul_i8(jobs[i].W, jobs[i].type, X, jobs[i].Y,
@@ -3313,8 +3342,8 @@ int mt_ref_matmul_pair(const void *W1, const void *W2, unsigned type,
     int tsz  = mt_type_size(type);
     if(blck <= 0 || tsz <= 0 || cols % blck != 0) return -1;
     int nblk = cols / blck;
-    const block_q8_K *ak = NULL;
-    const block_q8_0 *a0 = NULL;
+    block_q8_K *ak = NULL;
+    block_q8_0 *a0 = NULL;
     if(blck == 256 || mt_dx_is(type)){
         ak = malloc((size_t)batch * nblk * sizeof(block_q8_K));
         if(!ak) return -1;

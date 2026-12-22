@@ -15,6 +15,8 @@ static int token_exists(mt_gguf_file *f, const char *token){
     return -1;
 }
 
+/* 操你妈的claude */
+
 static int read_u32_kv(mt_gguf_file *f, const char *key, int defv){
     mt_gguf_kv *kv = mt_gguf_find_kv(f, key);
     if(!kv) return defv;

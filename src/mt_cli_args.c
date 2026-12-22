@@ -168,9 +168,9 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         if(!strcmp(k,"-dev")||!strcmp(k,"-debug")){ a->dev=1; continue; }
         if(!strcmp(k,"-Rk") && i+1<argc){
             const char *v = argv[++i];
-            if(!strcmp(v,"off")||!strcmp(v,"0")) a->q4l = 0;
-            else if(!strcmp(v,"all")||!strcmp(v,"1")) a->q4l = 1;
-            else if(!strcmp(v,"ffn")) a->q4l = 2;
+            if(!strcmp(v,"off")||!strcmp(v,"0")){ a->q4l = 0; setenv("MT_DX_Q4L", "0", 1); }
+            else if(!strcmp(v,"all")||!strcmp(v,"1")){ a->q4l = 1; setenv("MT_DX_Q4L", "1", 1); }
+            else if(!strcmp(v,"ffn")){ a->q4l = 2; setenv("MT_DX_Q4L", "ffn", 1); }
             else { fprintf(stderr,"-Rk must be off, all or ffn, got: %s\n", v); return -1; }
             continue;
         }
@@ -188,30 +188,30 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         }
         if(!strcmp(k,"-Rrffn") && i+1<argc){
             const char *v = argv[++i];
-            if(!strcmp(v,"4bit")||!strcmp(v,"4")) a->rr_ffn = 4;
-            else if(!strcmp(v,"5bit")||!strcmp(v,"5")) a->rr_ffn = 5;
+            if(!strcmp(v,"4bit")||!strcmp(v,"4")){ a->rr_ffn = 4; setenv("MT_RR_FFN", "1", 1); }
+            else if(!strcmp(v,"5bit")||!strcmp(v,"5")){ a->rr_ffn = 5; setenv("MT_RR_FFN", "0", 1); }
             else { fprintf(stderr,"-Rrffn must be 4bit or 5bit, got: %s\n", v); return -1; }
             continue;
         }
         if(!strcmp(k,"-Rw") && i+1<argc){
             const char *v = argv[++i];
-            if(!strcmp(v,"off")||!strcmp(v,"0")) a->w4 = 0;
-            else if(!strcmp(v,"ffn")||!strcmp(v,"1")) a->w4 = 1;
-            else if(!strcmp(v,"all")||!strcmp(v,"2")) a->w4 = 2;
+            if(!strcmp(v,"off")||!strcmp(v,"0")){ a->w4 = 0; setenv("MT_W4", "0", 1); }
+            else if(!strcmp(v,"ffn")||!strcmp(v,"1")){ a->w4 = 1; setenv("MT_W4", "1", 1); }
+            else if(!strcmp(v,"all")||!strcmp(v,"2")){ a->w4 = 2; setenv("MT_W4", "2", 1); }
             else { fprintf(stderr,"-Rw must be off, ffn or all, got: %s\n", v); return -1; }
             continue;
         }
         if(!strcmp(k,"-Rq") && i+1<argc){
             const char *v = argv[++i];
-            if(!strcmp(v,"8bit")||!strcmp(v,"8")) a->rq_x8 = 1;
-            else if(!strcmp(v,"off")||!strcmp(v,"0")) a->rq_x8 = 0;
+            if(!strcmp(v,"8bit")||!strcmp(v,"8")){ a->rq_x8 = 1; setenv("MT_X8", "1", 1); }
+            else if(!strcmp(v,"off")||!strcmp(v,"0")){ a->rq_x8 = 0; setenv("MT_X8", "0", 1); }
             else { fprintf(stderr,"-Rq must be 8bit or off, got: %s\n", v); return -1; }
             continue;
         }
         if(!strcmp(k,"-Rr") && i+1<argc){
             const char *v = argv[++i];
-            if(!strcmp(v,"4bit")||!strcmp(v,"4")) a->rr_bits = 4;
-            else if(!strcmp(v,"5bit")||!strcmp(v,"5")) a->rr_bits = 5;
+            if(!strcmp(v,"4bit")||!strcmp(v,"4")){ a->rr_bits = 4; setenv("MT_Q5R", "3", 1); }
+            else if(!strcmp(v,"5bit")||!strcmp(v,"5")){ a->rr_bits = 5; setenv("MT_Q5R", "4", 1); }
             else { fprintf(stderr,"-Rr must be 4bit or 5bit, got: %s\n", v); return -1; }
             continue;
         }

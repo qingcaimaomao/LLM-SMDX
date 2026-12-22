@@ -11,7 +11,9 @@ set -eu
 cd "$(dirname "$0")"
 mkdir -p build build/lib
 
+# 什么GPL，我还狗屁垃呢 
 # 什么FHS，我还FUCKS呢
+# NO claude
 
 ESC=$(printf '\033')
 G="${ESC}[1;42m"
@@ -411,10 +413,10 @@ fi
 COMMON_SRCS="src/mt_gguf.c src/mt_quant.c src/mt_ref.c src/mt_forward.c src/mt_kv.c \
     src/mt_sampler.c src/mt_bpe.c src/mt_neon.c src/mt_family.c src/mt_log.c \
     src/mt_mtmd.c src/mt_json.c src/mt_npu.c src/mt_nnapi.c \
-    src/mt_simd_x86.c src/mt_dx.c src/mt_quantize.c $GPU_SRC"
+    src/mt_simd_x86.c src/mt_dx.c src/mt_quantize.c src/mt_ccr.c $GPU_SRC"
 CLI_SRCS="src/mt_cli_args.c src/mt_cli_shell.c src/mt_llm_cli.c src/mt_cli_http.c src/mt_ep.c src/mt_zip.c"
 EXTRA_SRCS="src/mt_http.c src/mt_prefix.c src/mt_cekv.c src/mt_idsm.c src/mt_completion.c src/mt_mtmd_tool.c \
-    src/mt_weight.c \
+    src/mt_weight.c src/mt_ccr_tool.c \
     src/mt_npu_test.c src/mt_vision.c src/mt_image.c src/mt_mm_tool.c"
 if [ "$GPU" = 1 ]; then
     GPU_CHECK_SRC="src/mt_gpu_check_gpu.c"
@@ -558,6 +560,22 @@ if [ -n "$MODEL_SSL_LIBS" ]; then
     fi
 else
     echo "  llm-smdx-model: skipped (openssl not found)" >&2
+fi
+
+$CC $(obj_of src/mt_ccr_tool.c) $(obj_of src/mt_ccr.c) $(obj_of src/mt_json.c) \
+    -o build/llm-smdx-ccr $LDFLAGS || die "failed to build llm-smdx-ccr"
+
+if [ ! -f build/ccr.json ]; then
+    cat > build/ccr.json <<'CCREOF'
+{
+  "Rr": "OFF",
+  "Rrffn": "OFF",
+  "Rw": "OFF",
+  "Rq": "OFF",
+  "Rk": "OFF",
+  "Rc": "OFF"
+}
+CCREOF
 fi
 
 echo "${A}build OK${N}"

@@ -15,6 +15,7 @@
 #include <string.h>
 #include <math.h>
 #include "mt_log.h"
+#include "mt_ccr.h"
 
 #define C_T "\033[0m"
 #define C_G "\033[32m"
@@ -26,6 +27,7 @@
 /* 打劫！给我1块石头 */
 
 int main(int argc, char **argv){
+    mt_ccr_apply(argv[0]);
     if(argc < 3 || !strcmp(argv[1], "-h")){
         printf("\n  " C_C "llm-smdx-mm" C_T "  " C_D "-" C_T "  image -> text end to end (vision tower + LLM)\n"
                "\n" C_O "USAGE" C_T "\n"

@@ -122,6 +122,7 @@ Prints `<不支持图片输入>` when the model has no vision tower (mmproj).
 
 ## Build outputs
 - `build/llm-smdx-cli`
+- `build/llm-smdx-ccr`
 - `build/llm-smdx-http`
 - `build/llm-smdx-completion`
 - `build/llm-smdx-mtmd`

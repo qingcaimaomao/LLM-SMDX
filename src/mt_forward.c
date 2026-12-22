@@ -411,6 +411,14 @@ static const float *deq_tensor_borrow(mt_gguf_file *f, mt_gguf_tensor_info *t){
 #endif
 }
 
+static const float *deq_ro(mt_gguf_file *f, mt_gguf_tensor_info *t, float **heap){
+    *heap = NULL;
+    const float *p = deq_tensor_borrow(f, t);
+    if(p) return p;
+    *heap = deq_tensor(f, t);
+    return *heap;
+}
+
 static mt_gguf_tensor_info *find_norm2(mt_gguf_file *f, const char *a, const char *b){
     mt_gguf_tensor_info *t = mt_gguf_find_tensor(f, a);
     if(!t) t = mt_gguf_find_tensor(f, b);
@@ -671,7 +679,7 @@ static int mt_rr_ffn_on(void);
 static int mt_dx4r_on(void) __attribute__((unused));
 static double g_ffn4_rms = 0.0;
 static double g_dx4_rms = 0.0;
-static double g_dx4_e2 = 0.0, g_dx4_s2 = 0.0, g_dx4_min = 1e9, g_dx4_max = 0.0;
+static double g_dx4_e2 __attribute__((unused)) = 0.0, g_dx4_s2 __attribute__((unused)) = 0.0, g_dx4_min = 1e9, g_dx4_max = 0.0;
 static double g_w4_rms = 0.0;
 static double g_w4_e2 = 0.0, g_w4_s2 = 0.0, g_w4_min = 1e9, g_w4_max = 0.0;
 static pthread_mutex_t g_ffn4_acc_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1319,9 +1327,9 @@ static int mt_dx4r_skip(const mt_gguf_tensor_info *ti){
 }
 #else
 static int mt_dx4r_on(void){ return 0; }
-static int mt_dx4r_attn_on(void){ return 0; }
-static double mt_dx4r_maxrms(void){ return 0.0; }
-static int mt_dx4r_skip(const mt_gguf_tensor_info *ti){ (void)ti; return 1; }
+static __attribute__((unused)) int mt_dx4r_attn_on(void){ return 0; }
+static __attribute__((unused)) double mt_dx4r_maxrms(void){ return 0.0; }
+static __attribute__((unused)) int mt_dx4r_skip(const mt_gguf_tensor_info *ti){ (void)ti; return 1; }
 #endif
 
 static int mt_dx4r4_get(mt_gguf_file *f, mt_gguf_tensor_info *ti, int rows, int cols,
@@ -3175,7 +3183,7 @@ float *mt_forward_batch(mt_gguf_file *f, const mt_cfg *cfg,
 
     clock_gettime(CLOCK_MONOTONIC, &_bp2);
     { double _lay = (_bp2.tv_sec-_bp1.tv_sec)*1e3 + (_bp2.tv_nsec-_bp1.tv_nsec)/1e6;
-      double _tot = (_bp2.tv_sec-_bp0.tv_sec)*1e3 + (_bp2.tv_nsec-_bp0.tv_nsec)/1e6;
+      double _tot __attribute__((unused)) = (_bp2.tv_sec-_bp0.tv_sec)*1e3 + (_bp2.tv_nsec-_bp0.tv_nsec)/1e6;
       if(getenv("MT_PF_LOG"))
           fprintf(stderr, "[bp] layers %.0f ms | norm+qkv %.0f | qknorm+rope+kv %.0f | attn %.0f | oproj+postnorm %.0f | ffn %.0f\n",
                   _lay, g_dp[0], g_dp[1], g_dp[2], g_dp[3], g_dp[4]);
@@ -3234,6 +3242,16 @@ fail:
     return NULL;
 }
 
+static float *g_dc_buf[10] = {0};
+static size_t g_dc_cap[10] = {0};
+static int dc_scratch_ensure(int i, size_t n){
+    if(n <= g_dc_cap[i]) return 0;
+    float *p = (float*)realloc(g_dc_buf[i], n * sizeof(float));
+    if(!p) return -1;
+    g_dc_buf[i] = p; g_dc_cap[i] = n;
+    return 0;
+}
+
 int mt_forward_decode_batch(mt_gguf_file *f, const mt_cfg *cfg,
                             mt_kv_cache **kvcs, const int *tokens,
                             const int *positions, int n, float *logits_out){
@@ -3255,17 +3273,14 @@ int mt_forward_decode_batch(mt_gguf_file *f, const mt_cfg *cfg,
     int rc = -1;
     float *X = NULL, *H = NULL, *Q = NULL, *K = NULL, *V = NULL;
     float *AO = NULL, *G = NULL, *U = NULL, *O = NULL, *HN = NULL;
-    X  = calloc((size_t)n * n_embd, sizeof(float));
-    H  = malloc((size_t)n * n_embd * sizeof(float));
-    Q  = malloc((size_t)n * q_dim * sizeof(float));
-    K  = malloc((size_t)n * kv_dim * sizeof(float));
-    V  = malloc((size_t)n * kv_dim * sizeof(float));
-    AO = malloc((size_t)n * q_dim * sizeof(float));
-    G  = malloc((size_t)n * n_ff * sizeof(float));
-    U  = malloc((size_t)n * n_ff * sizeof(float));
-    O  = malloc((size_t)n * n_embd * sizeof(float));
-    HN = malloc((size_t)n * n_embd * sizeof(float));
-    if(!X || !H || !Q || !K || !V || !AO || !G || !U || !O || !HN) goto done;
+    if(dc_scratch_ensure(0,(size_t)n*n_embd) || dc_scratch_ensure(1,(size_t)n*n_embd) ||
+       dc_scratch_ensure(2,(size_t)n*q_dim)  || dc_scratch_ensure(3,(size_t)n*kv_dim) ||
+       dc_scratch_ensure(4,(size_t)n*kv_dim) || dc_scratch_ensure(5,(size_t)n*q_dim) ||
+       dc_scratch_ensure(6,(size_t)n*n_ff)   || dc_scratch_ensure(7,(size_t)n*n_ff) ||
+       dc_scratch_ensure(8,(size_t)n*n_embd) || dc_scratch_ensure(9,(size_t)n*n_embd)) goto done;
+    X=g_dc_buf[0]; H=g_dc_buf[1]; Q=g_dc_buf[2]; K=g_dc_buf[3]; V=g_dc_buf[4];
+    AO=g_dc_buf[5]; G=g_dc_buf[6]; U=g_dc_buf[7]; O=g_dc_buf[8]; HN=g_dc_buf[9];
+    memset(X, 0, (size_t)n*n_embd*sizeof(float));
 
     for(int b = 0; b < n; b++){
         if(embed_row(f, te, tokens[b], n_embd, X + (size_t)b * n_embd) != 0) goto done;
@@ -3276,11 +3291,11 @@ int mt_forward_decode_batch(mt_gguf_file *f, const mt_cfg *cfg,
         mt_npu_set_cur_layer(l);
 
         snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", l);
-        { float *w = deq_tensor(f, mt_gguf_find_tensor(f, nm));
-          if(!w) goto done;
+        { float *own=NULL; const float *w = deq_ro(f, mt_gguf_find_tensor(f, nm), &own);
+          if(!w){ free(own); goto done; }
           for(int b = 0; b < n; b++)
               mt_ref_rms_norm(H + (size_t)b*n_embd, X + (size_t)b*n_embd, w, n_embd, cfg->rms_eps);
-          free(w); }
+          free(own); }
 
         snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", l);
         mt_gguf_tensor_info *tq = mt_gguf_find_tensor(f, nm);
@@ -3294,14 +3309,14 @@ int mt_forward_decode_batch(mt_gguf_file *f, const mt_cfg *cfg,
         if(mt_bmm(f, tv, H, V, n, kv_dim, n_embd) != 0) goto done;
 
         snprintf(nm, sizeof(nm), "blk.%d.attn_q.bias", l);
-        { float *bb = deq_tensor(f, mt_gguf_find_tensor(f, nm));
-          if(bb){ for(int b = 0; b < n; b++) for(int j = 0; j < q_dim; j++) Q[(size_t)b*q_dim+j] += bb[j]; free(bb); } }
+        { float *own=NULL; const float *bb = deq_ro(f, mt_gguf_find_tensor(f, nm), &own);
+          if(bb){ for(int b = 0; b < n; b++) for(int j = 0; j < q_dim; j++) Q[(size_t)b*q_dim+j] += bb[j]; free(own); } }
         snprintf(nm, sizeof(nm), "blk.%d.attn_k.bias", l);
-        { float *bb = deq_tensor(f, mt_gguf_find_tensor(f, nm));
-          if(bb){ for(int b = 0; b < n; b++) for(int j = 0; j < kv_dim; j++) K[(size_t)b*kv_dim+j] += bb[j]; free(bb); } }
+        { float *own=NULL; const float *bb = deq_ro(f, mt_gguf_find_tensor(f, nm), &own);
+          if(bb){ for(int b = 0; b < n; b++) for(int j = 0; j < kv_dim; j++) K[(size_t)b*kv_dim+j] += bb[j]; free(own); } }
         snprintf(nm, sizeof(nm), "blk.%d.attn_v.bias", l);
-        { float *bb = deq_tensor(f, mt_gguf_find_tensor(f, nm));
-          if(bb){ for(int b = 0; b < n; b++) for(int j = 0; j < kv_dim; j++) V[(size_t)b*kv_dim+j] += bb[j]; free(bb); } }
+        { float *own=NULL; const float *bb = deq_ro(f, mt_gguf_find_tensor(f, nm), &own);
+          if(bb){ for(int b = 0; b < n; b++) for(int j = 0; j < kv_dim; j++) V[(size_t)b*kv_dim+j] += bb[j]; free(own); } }
 
         for(int b = 0; b < n; b++)
             mt_ref_rope_impl(Q + (size_t)b*q_dim, K + (size_t)b*kv_dim,
@@ -3326,16 +3341,16 @@ int mt_forward_decode_batch(mt_gguf_file *f, const mt_cfg *cfg,
         if(!to) goto done;
         if(mt_bmm(f, to, AO, O, n, n_embd, q_dim) != 0) goto done;
         snprintf(nm, sizeof(nm), "blk.%d.attn_output.bias", l);
-        { float *bb = deq_tensor(f, mt_gguf_find_tensor(f, nm));
-          if(bb){ for(int b = 0; b < n; b++) for(int j = 0; j < n_embd; j++) O[(size_t)b*n_embd+j] += bb[j]; free(bb); } }
+        { float *own=NULL; const float *bb = deq_ro(f, mt_gguf_find_tensor(f, nm), &own);
+          if(bb){ for(int b = 0; b < n; b++) for(int j = 0; j < n_embd; j++) O[(size_t)b*n_embd+j] += bb[j]; free(own); } }
         for(size_t i = 0; i < (size_t)n * n_embd; i++) X[i] += O[i];
 
         snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", l);
-        { float *w = deq_tensor(f, mt_gguf_find_tensor(f, nm));
-          if(!w) goto done;
+        { float *own=NULL; const float *w = deq_ro(f, mt_gguf_find_tensor(f, nm), &own);
+          if(!w){ free(own); goto done; }
           for(int b = 0; b < n; b++)
               mt_ref_rms_norm(H + (size_t)b*n_embd, X + (size_t)b*n_embd, w, n_embd, cfg->rms_eps);
-          free(w); }
+          free(own); }
 
         snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", l);
         mt_gguf_tensor_info *tg = mt_gguf_find_tensor(f, nm);
@@ -3354,17 +3369,16 @@ int mt_forward_decode_batch(mt_gguf_file *f, const mt_cfg *cfg,
     mt_gguf_tensor_info *t_on = mt_gguf_find_tensor(f, "output.norm.weight");
     if(!t_on) t_on = mt_gguf_find_tensor(f, "output_norm.weight");
     if(!t_on) goto done;
-    { float *w = deq_tensor(f, t_on);
-      if(!w) goto done;
+    { float *own=NULL; const float *w = deq_ro(f, t_on, &own);
+      if(!w){ free(own); goto done; }
       for(int b = 0; b < n; b++)
           mt_ref_rms_norm(HN + (size_t)b*n_embd, X + (size_t)b*n_embd, w, n_embd, cfg->rms_eps);
-      free(w); }
+      free(own); }
 
     if(mt_bmm(f, te, HN, logits_out, n, vocab, n_embd) != 0) goto done;
     rc = 0;
 
 done:
-    free(X); free(H); free(Q); free(K); free(V); free(AO); free(G); free(U); free(O); free(HN);
     return rc;
 }
 

@@ -19,6 +19,7 @@
 #include "mt_gpu.h"
 #include "mt_npu.h"
 #include "mt_cli_args.h"
+#include "mt_ccr.h"
 
 void mt_forward_set_ngl(int);
 void mt_forward_set_force_f32(int);
@@ -216,9 +217,9 @@ static int parse(int argc, char **argv, comp_args *c){
         }
         else if(is_opt(a,"-Rk",NULL)){
             NEED_VALUE();
-            if(!strcmp(v,"off")||!strcmp(v,"0")) c->q4l = 0;
-            else if(!strcmp(v,"all")||!strcmp(v,"1")) c->q4l = 1;
-            else if(!strcmp(v,"ffn")) c->q4l = 2;
+            if(!strcmp(v,"off")||!strcmp(v,"0")){ c->q4l = 0; setenv("MT_DX_Q4L", "0", 1); }
+            else if(!strcmp(v,"all")||!strcmp(v,"1")){ c->q4l = 1; setenv("MT_DX_Q4L", "1", 1); }
+            else if(!strcmp(v,"ffn")){ c->q4l = 2; setenv("MT_DX_Q4L", "ffn", 1); }
             else { fprintf(stderr,"-Rk must be off, all or ffn, got: %s\n", v); return -1; }
             need=1;
         }
@@ -226,30 +227,30 @@ static int parse(int argc, char **argv, comp_args *c){
         else if(is_opt(a,"-Rcr",NULL)){ NEED_VALUE(); c->cand_refresh = atoi(v); need=1; }
         else if(is_opt(a,"-Rrffn",NULL)){
             NEED_VALUE();
-            if(!strcmp(v,"4bit")||!strcmp(v,"4")) c->rr_ffn = 4;
-            else if(!strcmp(v,"5bit")||!strcmp(v,"5")) c->rr_ffn = 5;
+            if(!strcmp(v,"4bit")||!strcmp(v,"4")){ c->rr_ffn = 4; setenv("MT_RR_FFN", "1", 1); }
+            else if(!strcmp(v,"5bit")||!strcmp(v,"5")){ c->rr_ffn = 5; setenv("MT_RR_FFN", "0", 1); }
             else { fprintf(stderr,"-Rrffn must be 4bit or 5bit, got: %s\n", v); return -1; }
             need=1;
         }
         else if(is_opt(a,"-Rw",NULL)){
             NEED_VALUE();
-            if(!strcmp(v,"off")||!strcmp(v,"0")) c->w4 = 0;
-            else if(!strcmp(v,"ffn")||!strcmp(v,"1")) c->w4 = 1;
-            else if(!strcmp(v,"all")||!strcmp(v,"2")) c->w4 = 2;
+            if(!strcmp(v,"off")||!strcmp(v,"0")){ c->w4 = 0; setenv("MT_W4", "0", 1); }
+            else if(!strcmp(v,"ffn")||!strcmp(v,"1")){ c->w4 = 1; setenv("MT_W4", "1", 1); }
+            else if(!strcmp(v,"all")||!strcmp(v,"2")){ c->w4 = 2; setenv("MT_W4", "2", 1); }
             else { fprintf(stderr,"-Rw must be off, ffn or all, got: %s\n", v); return -1; }
             need=1;
         }
         else if(is_opt(a,"-Rq",NULL)){
             NEED_VALUE();
-            if(!strcmp(v,"8bit")||!strcmp(v,"8")) c->rq_x8 = 1;
-            else if(!strcmp(v,"off")||!strcmp(v,"0")) c->rq_x8 = 0;
+            if(!strcmp(v,"8bit")||!strcmp(v,"8")){ c->rq_x8 = 1; setenv("MT_X8", "1", 1); }
+            else if(!strcmp(v,"off")||!strcmp(v,"0")){ c->rq_x8 = 0; setenv("MT_X8", "0", 1); }
             else { fprintf(stderr,"-Rq must be 8bit or off, got: %s\n", v); return -1; }
             need=1;
         }
         else if(is_opt(a,"-Rr",NULL)){
             NEED_VALUE();
-            if(!strcmp(v,"4bit")||!strcmp(v,"4")) c->rr_bits = 4;
-            else if(!strcmp(v,"5bit")||!strcmp(v,"5")) c->rr_bits = 5;
+            if(!strcmp(v,"4bit")||!strcmp(v,"4")){ c->rr_bits = 4; setenv("MT_Q5R", "3", 1); }
+            else if(!strcmp(v,"5bit")||!strcmp(v,"5")){ c->rr_bits = 5; setenv("MT_Q5R", "4", 1); }
             else { fprintf(stderr,"-Rr must be 4bit or 5bit\n"); return -1; }
             need=1;
         }
@@ -464,6 +465,7 @@ static const char *mt_tps_color(double tps){
 /* 我觉得这个项目在github上能有3颗星就不错了 */
 
 int main(int argc, char **argv){
+    mt_ccr_apply(argv[0]);
     comp_args c;
     memset(&c, 0, sizeof c);
     c.n_predict = 128;
@@ -489,9 +491,10 @@ int main(int argc, char **argv){
     }
     if(c.dev) g_mt_dev = 1;
 
-    if(c.q4l == 0) setenv("MT_DX_Q4L", "0", 1);
+    if(c.q4l == 0){ if(!getenv("MT_DX_Q4L")) setenv("MT_DX_Q4L", "0", 1); }
     else if(c.q4l == 1) setenv("MT_DX_Q4L", "1", 1);
     else if(c.q4l == 2) setenv("MT_DX_Q4L", "ffn", 1);
+    if(c.cand <= 0){ const char *e = getenv("MT_CAND"); if(e && e[0]) c.cand = atoi(e); }
     if(c.rr_ffn == 4) setenv("MT_RR_FFN", "1", 1);
     else if(c.rr_ffn == 5) setenv("MT_RR_FFN", "0", 1);
     if(c.rq_x8){

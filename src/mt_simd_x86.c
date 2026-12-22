@@ -145,7 +145,7 @@ MT_AVX2 float mt_vec_dot_q4_K_q8_K_avx2(const block_q4_K *w, const block_q8_K *a
     return mt_q4k_dot_one(w, a, nb, _mm256_set1_epi8(0x0F));
 }
 
-MT_AVX2 static inline __m256i mt_q4kl_group(const uint8_t *qs, const int8_t *y, int g,
+MT_AVX2 static __attribute__((unused)) inline __m256i mt_q4kl_group(const uint8_t *qs, const int8_t *y, int g,
                                             __m256i nib, __m256i c8, __m256i ones){
     __m256i v = _mm256_loadu_si256((const __m256i *)qs);
     if(g == 3) v = _mm256_blend_epi32(v, _mm256_set1_epi32((int)0x88888888u), 0xC0);
@@ -161,7 +161,7 @@ MT_AVX2 static inline __m256i mt_q4kl_group(const uint8_t *qs, const int8_t *y, 
 MT_AVX2 float mt_vec_dot_q4kl_q8_K(const block_q4kl *w, const block_q8_K *a, int nb){
     const __m256i nib = _mm256_set1_epi8(0x0F);
     const __m256i c8  = _mm256_set1_epi8(8);
-    const __m256i ones= _mm256_set1_epi16(1);
+    const __m256i ones __attribute__((unused))= _mm256_set1_epi16(1);
     __m256 acc = _mm256_setzero_ps();
     for(int i = 0; i < nb; i++){
         uint32_t sl; memcpy(&sl, w[i].sc, 4);
@@ -1112,7 +1112,7 @@ MT_AVX512 static void mt_mmk512_q4_##N(const block_q4_K *w,                     
 MT_MMK4512_DEF(8) MT_MMK4512_DEF(4) MT_MMK4512_DEF(2)
 
 #define MT_MMK4_DEF(N)                                                         \
-MT_AVX2 static void mt_mmk_q4_##N(const block_q4_K *w,                          \
+MT_AVX2 static __attribute__((unused)) void mt_mmk_q4_##N(const block_q4_K *w,                          \
         const block_q8_K *const *av, int nb, float *out){                       \
     const __m256i nib = _mm256_set1_epi8(0x0F);                                 \
     __m256 facc[N], macc[N];                                                    \
@@ -1187,12 +1187,12 @@ MT_AVX2 static void mt_mmk_q4_##N(const block_q4_K *w,                          
 
 MT_MMK4_DEF(8) MT_MMK4_DEF(4) MT_MMK4_DEF(2) MT_MMK4_DEF(1)
 
-MT_AVX2 static inline __m256i mt_q6g(const __m256i q, const int8_t *y, const __m256i sc){
+MT_AVX2 static __attribute__((unused)) inline __m256i mt_q6g(const __m256i q, const int8_t *y, const __m256i sc){
     return _mm256_madd_epi16(sc, _mm256_maddubs_epi16(q, _mm256_loadu_si256((const __m256i *)y)));
 }
 
 #define MT_MMK6_DEF(N)                                                         \
-MT_AVX2 static void mt_mmk_q6_##N(const block_q6_K *w,                          \
+MT_AVX2 static __attribute__((unused)) void mt_mmk_q6_##N(const block_q6_K *w,                          \
         const block_q8_K *const *av, int nb, float *out){                       \
     const __m256i m03 = _mm256_set1_epi8(0x03);                                \
     const __m256i m0f = _mm256_set1_epi8(0x0F);                                \
@@ -1795,7 +1795,7 @@ MT_AVX2 void mt_dot_q4r4_q8_0_b4_avx2(const uint8_t *w4, const block_q8_0 *a,
 MT_AVX2 static inline __m128i mt_x_hi_bits(uint32_t h, int sh){
     __m128i xv = _mm_cvtsi32_si128((int)(h >> sh));
     __m128i rep = _mm_shuffle_epi8(xv, _mm_setr_epi8(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1));
-    __m128i bm = _mm_setr_epi8(1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128);
+    __m128i bm = _mm_setr_epi8(1,2,4,8,16,32,64,-128, 1,2,4,8,16,32,64,-128);
     __m128i z = _mm_cmpeq_epi8(_mm_and_si128(rep, bm), _mm_setzero_si128());
     return _mm_andnot_si128(z, _mm_set1_epi8(0x10));
 }

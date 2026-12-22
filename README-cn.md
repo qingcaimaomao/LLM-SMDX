@@ -129,7 +129,22 @@ HTTP 服务
 - `build/llm-smdx-gpu`
 - `build/llm-smdx-npu`
 - `build/llm-smdx-mm`
+- `build/llm-smdx-ccr`
 - `build/lib/libllm-smdx_gpu_*.so`
+- `build/ccr.json`（默认全 OFF，编译后自动生成，已存在则不覆盖）
+
+## CCR 配置
+
+`./build/llm-smdx-ccr` 用于统一设置 R 系列优化参数，无需每次手写命令行参数。
+
+```sh
+./build/llm-smdx-ccr            # 交互式选择界面，↑↓ 选择，空格/Enter 切换 ON/OFF，q 退出
+./build/llm-smdx-ccr --list     # 查看当前配置
+./build/llm-smdx-ccr --set Rr=ON
+./build/llm-smdx-ccr --reset    # 全部恢复 OFF
+```
+
+选项置为 `ON` 后，`llm-smdx-cli`、`llm-smdx-http`、`llm-smdx-completion`、`llm-smdx-mm` 启动时自动读取 `build/ccr.json` 并启用对应参数；命令行显式传入 `-Rr` / `-Rrffn` 等参数时以命令行优先。默认全部 OFF，保持原始行为。
 
 ## 实测成绩
 
