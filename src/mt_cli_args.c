@@ -71,6 +71,7 @@ void mt_args_help(void){
         "  " MT_O "-ctx" MT_R " <N>         context window, tokens                  " MT_D "[default 2048]" MT_R "\n"
         "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default auto]" MT_R "\n"
         "  " MT_O "-no-mmap" MT_R "       load weights into heap, skip page cache\n"
+        "  " MT_O "-no-avx512" MT_R "     disable AVX512 / AVX512-VNNI kernels " MT_D "[default auto on supported x86]" MT_R "\n"
         "\n" MT_S "BACKENDS" MT_R "\n"
         "  " MT_O "-gpu" MT_R " <N>         offload N layers to GPU backend         " MT_D "[default 0]" MT_R "\n"
         "  " MT_O "-npu" MT_R " <N>         offload N layers to NPU                 " MT_D "[experimental]" MT_R "\n"
@@ -165,6 +166,19 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         if(!strcmp(k,"-no-mmap")){ a->no_mmap=1; continue; }
         if(!strcmp(k,"-no-loop")||!strcmp(k,"--no-loop")){ a->no_loop=1; continue; }
         if(!strcmp(k,"-mmap")){ a->no_mmap=0; continue; }
+        if(!strcmp(k,"-avx512")){
+            a->avx512=1; a->no_avx512=0;
+            setenv("MT_AVX512", "1", 1);
+            setenv("MT_VNNI", "1", 1);
+            continue;
+        }
+        if(!strcmp(k,"-no-avx512")){
+            a->avx512=0; a->no_avx512=1;
+            setenv("MT_AVX512", "0", 1);
+            setenv("MT_VNNI", "0", 1);
+            setenv("MT_I8", "0", 1);
+            continue;
+        }
         if(!strcmp(k,"-dev")||!strcmp(k,"-debug")){ a->dev=1; continue; }
         if(!strcmp(k,"-Rk") && i+1<argc){
             const char *v = argv[++i];
@@ -325,6 +339,14 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
         else { fprintf(stderr,"unknown arg: %s\n",k); return -1; }
     }
     if(a->help || a->version) return 0;
+    if(!a->no_avx512 && mt_cpu_has_avx512() && !getenv("MT_AVX512")){
+        setenv("MT_AVX512", "1", 1);
+        setenv("MT_VNNI", "1", 1);
+        a->avx512 = 1;
+    }
+    { const char *e = getenv("MT_AVX512");
+      if(!a->avx512 && !(e && atoi(e)) && mt_cpu_has_avx512())
+          fprintf(stderr, "检测到设备允许AVX512，可使用-avx512来启用 / Device detected AVX512 support. You can use -avx512 to enable it\n"); }
     if(a->http_key && a->http_key[0]) a->http = 1;
     if(!a->model_path){ fprintf(stderr,"-m <model.gguf> required\n"); return -1; }
     if(a->ctx < 8 || a->ctx > 65536){ fprintf(stderr,"-ctx must be 8..65536\n"); return -1; }

@@ -75,16 +75,14 @@ int mt_sample(float *logits,int n,mt_sampler *s){
     if(!isfinite(s->top_p) || s->top_p <= 0.0f) s->top_p = 1.0f;
     if(s->top_p > 1.0f) s->top_p = 1.0f;
     float inv=1.0f/s->temperature;
-    for(int i=0;i<n;i++)logits[i]*=inv;
-
-     
 
     int k = (s->top_k > 0 && s->top_k < n) ? s->top_k : n;
     if(k > 256) k = 256;
     mt_vi top[256];
     int cnt = 0;
     for(int i = 0; i < n; i++){
-        float v = logits[i];
+        float v = logits[i] * inv;
+        logits[i] = v;
         if(cnt < k){
             int j = cnt++;
             while(j > 0 && top[j-1].v < v){ top[j] = top[j-1]; j--; }
@@ -99,12 +97,13 @@ int mt_sample(float *logits,int n,mt_sampler *s){
 
      
      
+    double ev[256];
     double sum=0;
     k = cnt;
-    for(int i=0;i<k;i++){ sum += exp(arr[i].v - arr[0].v); }
+    for(int i=0;i<k;i++){ ev[i]=exp(arr[i].v - arr[0].v); sum += ev[i]; }
     double acc=0; int cut=k;
     for(int i=0;i<k;i++){
-        double p=exp(arr[i].v - arr[0].v)/sum;
+        double p=ev[i]/sum;
         acc+=p;
         if(acc>=s->top_p){ cut=i+1; break; }
     }
@@ -112,7 +111,7 @@ int mt_sample(float *logits,int n,mt_sampler *s){
     double r=(double)rnd(&s->rng)*acc;
     double a2=0; int chosen=arr[0].i;
     for(int i=0;i<cut;i++){
-        double p=exp(arr[i].v - arr[0].v)/sum;
+        double p=ev[i]/sum;
         a2+=p;
         if(r<=a2){ chosen=arr[i].i; break; }
     }

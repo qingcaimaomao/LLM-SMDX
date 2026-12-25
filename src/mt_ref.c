@@ -1951,6 +1951,37 @@ typedef struct {
 
 static mt_i8ent *g_i8 = NULL;
 static int g_i8n = 0, g_i8cap = 0;
+static uint32_t *g_i8_idx = NULL;
+static int g_i8_idx_cap = 0;
+
+static uint32_t i8_hash(const void *key){
+    uint64_t h = (uint64_t)(uintptr_t)key;
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return (uint32_t)h;
+}
+
+static void i8_idx_insert_locked(const void *key, int idx){
+    uint32_t cap = (uint32_t)g_i8_idx_cap;
+    uint32_t h = i8_hash(key) & (cap - 1);
+    while(g_i8_idx[h]) h = (h + 1) & (cap - 1);
+    g_i8_idx[h] = (uint32_t)(idx + 1);
+}
+
+static int i8_idx_find(const void *W, unsigned type, int rows, int cols){
+    if(!g_i8_idx_cap) return -1;
+    uint32_t cap = (uint32_t)g_i8_idx_cap;
+    uint32_t h = i8_hash(W) & (cap - 1);
+    for(uint32_t p = 0; p < cap; p++){
+        uint32_t v = g_i8_idx[h];
+        if(!v) return -1;
+        mt_i8ent *e = &g_i8[v - 1];
+        if(e->key == W && e->type == type && e->rows == rows && e->cols == cols) return (int)(v - 1);
+        h = (h + 1) & (cap - 1);
+    }
+    return -1;
+}
 
 static int mt_i8_ok(void){
     static int c = -1;
@@ -2006,6 +2037,18 @@ MT_I8_ATTR static void mt_i8_pack_row(const float *x, int8_t *q, int cols,
     *wsum = sum;
 }
 
+static float *g_i8_as = NULL;
+static size_t g_i8_as_cap = 0;
+static float *i8_as_ensure(size_t need){
+    if(need > g_i8_as_cap){
+        float *p = (float*)realloc(g_i8_as, need * sizeof(float));
+        if(!p) return NULL;
+        g_i8_as = p; g_i8_as_cap = need;
+    }
+    return g_i8_as;
+}
+static pthread_mutex_t g_i8_mu = PTHREAD_MUTEX_INITIALIZER;
+
 typedef struct {
     const uint8_t *base;
     size_t rb;
@@ -2036,9 +2079,10 @@ static mt_i8ent *mt_i8_get(const void *W, unsigned type, int rows, int cols){
     int blck = mt_type_blck(type), tsz = mt_type_size(type);
     if(blck <= 0 || tsz <= 0 || cols % blck) return NULL;
     if((size_t)rows * (size_t)cols > (size_t)200 * 1024 * 1024) return NULL;
-    for(int i = 0; i < g_i8n; i++)
-        if(g_i8[i].key == W && g_i8[i].type == type &&
-           g_i8[i].rows == rows && g_i8[i].cols == cols) return &g_i8[i];
+    pthread_mutex_lock(&g_i8_mu);
+    int hit = i8_idx_find(W, type, rows, cols);
+    pthread_mutex_unlock(&g_i8_mu);
+    if(hit >= 0) return &g_i8[hit];
     int8_t  *qw = (int8_t *)malloc((size_t)rows * (size_t)cols);
     float   *sc = (float *)malloc((size_t)rows * sizeof(float));
     int32_t *ws = (int32_t *)malloc((size_t)rows * sizeof(int32_t));
@@ -2047,13 +2091,29 @@ static mt_i8ent *mt_i8_get(const void *W, unsigned type, int rows, int cols){
     size_t rb = (size_t)(cols / blck) * (size_t)tsz;
     mt_i8bld bld = { base, rb, type, cols, qw, sc, ws };
     mt_ref_parallel(mt_i8_build_range, &bld, rows);
+    pthread_mutex_lock(&g_i8_mu);
+    hit = i8_idx_find(W, type, rows, cols);
+    if(hit >= 0){
+        pthread_mutex_unlock(&g_i8_mu);
+        free(qw); free(sc); free(ws);
+        return &g_i8[hit];
+    }
     if(g_i8n == g_i8cap){
         int cap = g_i8cap ? g_i8cap * 2 : 8;
         mt_i8ent *p = (mt_i8ent *)realloc(g_i8, (size_t)cap * sizeof(*p));
-        if(!p){ free(qw); free(sc); free(ws); return NULL; }
+        if(!p){ pthread_mutex_unlock(&g_i8_mu); free(qw); free(sc); free(ws); return NULL; }
         g_i8 = p;
         g_i8cap = cap;
+        int ni = g_i8_idx_cap ? g_i8_idx_cap : 32;
+        while(ni < cap * 2) ni *= 2;
+        uint32_t *ip = (uint32_t *)calloc((size_t)ni, sizeof *ip);
+        if(!ip){ pthread_mutex_unlock(&g_i8_mu); free(qw); free(sc); free(ws); return NULL; }
+        free(g_i8_idx);
+        g_i8_idx = ip;
+        g_i8_idx_cap = ni;
+        for(int i = 0; i < g_i8n; i++) i8_idx_insert_locked(g_i8[i].key, i);
     }
+    i8_idx_insert_locked(W, g_i8n);
     g_i8[g_i8n].key = W;
     g_i8[g_i8n].type = type;
     g_i8[g_i8n].rows = rows;
@@ -2061,7 +2121,9 @@ static mt_i8ent *mt_i8_get(const void *W, unsigned type, int rows, int cols){
     g_i8[g_i8n].w = qw;
     g_i8[g_i8n].sc = sc;
     g_i8[g_i8n].wsum = ws;
-    return &g_i8[g_i8n++];
+    hit = g_i8n++;
+    pthread_mutex_unlock(&g_i8_mu);
+    return &g_i8[hit];
 }
 
 int mt_ref_i8_warm(const void *W, unsigned type, int rows, int cols){
@@ -2069,10 +2131,18 @@ int mt_ref_i8_warm(const void *W, unsigned type, int rows, int cols){
 }
 
 static void mt_i8_free_all(void){
+    pthread_mutex_lock(&g_i8_mu);
     for(int i = 0; i < g_i8n; i++){ free(g_i8[i].w); free(g_i8[i].sc); free(g_i8[i].wsum); }
     free(g_i8);
     g_i8 = NULL;
     g_i8n = g_i8cap = 0;
+    free(g_i8_idx);
+    g_i8_idx = NULL;
+    g_i8_idx_cap = 0;
+    free(g_i8_as);
+    g_i8_as = NULL;
+    g_i8_as_cap = 0;
+    pthread_mutex_unlock(&g_i8_mu);
 }
 
 typedef struct { uint8_t *q; float *sc; int batch, cols; } mt_i8act;
@@ -2225,6 +2295,20 @@ int mt_ref_i8_warm(const void *W, unsigned type, int rows, int cols){
 }
 #endif
 
+static uint8_t *g_act_buf[2] = {NULL, NULL};
+static size_t g_act_cap[2] = {0, 0};
+static uint8_t *act_buf_ensure(int slot, size_t need){
+    if(need > g_act_cap[slot]){
+        uint8_t *p = (uint8_t*)realloc(g_act_buf[slot], need);
+        if(!p) return NULL;
+        g_act_buf[slot] = p; g_act_cap[slot] = need;
+    }
+    return g_act_buf[slot];
+}
+static void act_buf_trim(void){
+    for(int i = 0; i < 2; i++)
+        if(g_act_cap[i] > (64u << 20)){ free(g_act_buf[i]); g_act_buf[i] = NULL; g_act_cap[i] = 0; }
+}
 static int mt_ref_matmul_i8(const void *W, unsigned type, const float *X, float *Y,
                             int batch, int rows, int cols);
 
@@ -2250,9 +2334,9 @@ static int mt_ref_matmul_i8(const void *W, unsigned type, const float *X, float 
     if(batch < 2 || (cols & 63) || rows < 4) return -1;
     mt_i8ent *e = mt_i8_get(W, type, rows, cols);
     if(!e) return -1;
-    uint8_t *q = (uint8_t *)malloc((size_t)batch * (size_t)cols);
-    float *as = (float *)malloc((size_t)batch * sizeof(float));
-    if(!q || !as){ free(q); free(as); return -1; }
+    uint8_t *q = act_buf_ensure(0, (size_t)batch * (size_t)cols);
+    float *as = i8_as_ensure((size_t)batch);
+    if(!q || !as) return -1;
     for(int b = 0; b < batch; b++)
         mt_i8_quant_row(X + (size_t)b * cols, q + (size_t)b * cols, &as[b], cols);
     mt_i8act act = { q, as, batch, cols };
@@ -2280,8 +2364,6 @@ static int mt_ref_matmul_i8(const void *W, unsigned type, const float *X, float 
         }
         mt_pool_run(tk, nt);
     }
-    free(q);
-    free(as);
     return 0;
 #endif
 }
@@ -2313,9 +2395,9 @@ int mt_ref_matmul_i8_pair(const void *W1, const void *W2, unsigned type,
     if(!e1) return -1;
     mt_i8ent *e2 = mt_i8_get(W2, type, rows, cols);
     if(!e2) return -1;
-    uint8_t *q = (uint8_t *)malloc((size_t)batch * (size_t)cols);
-    float *as = (float *)malloc((size_t)batch * sizeof(float));
-    if(!q || !as){ free(q); free(as); return -1; }
+    uint8_t *q = act_buf_ensure(0, (size_t)batch * (size_t)cols);
+    float *as = i8_as_ensure((size_t)batch);
+    if(!q || !as) return -1;
     for(int b = 0; b < batch; b++)
         mt_i8_quant_row(X + (size_t)b * cols, q + (size_t)b * cols, &as[b], cols);
     mt_i8act act = { q, as, batch, cols };
@@ -2344,8 +2426,6 @@ int mt_ref_matmul_i8_pair(const void *W1, const void *W2, unsigned type,
         }
         mt_pool_run(tk, nt);
     }
-    free(q);
-    free(as);
     return 0;
 #endif
 }
@@ -2767,7 +2847,9 @@ int mt_ref_matmul_blk(const void *W, unsigned type, const float *X, float *Y,
     int blck = mt_type_blck(type), tsz = mt_type_size(type);
     if(blck <= 0 || blck > 256 || tsz <= 0 || cols % blck) return -1;
     int nblk = cols / blck;
-    if(mt_x86_avx2() && !getenv("MT_NO_QK") && batch >= 2 && batch <= 32 && blck == 256 &&
+    static int no_qk = -1;
+    if(no_qk < 0) no_qk = getenv("MT_NO_QK") ? 1 : 0;
+    if(mt_x86_avx2() && !no_qk && batch >= 2 && batch <= 32 && blck == 256 &&
        (type == MT_GGML_TYPE_Q4_K || type == MT_GGML_TYPE_Q6_K)){
         block_q8_K *ak = (block_q8_K*)malloc((size_t)batch * (size_t)nblk * sizeof(block_q8_K));
         if(ak){
@@ -3134,12 +3216,12 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
         /* nothing else to prepare */
     } else if(blck == 256 || mt_dx_is(type)){
         if((size_t)batch > (size_t)-1 / ((size_t)nblk * sizeof(block_q8_K))) return -1;
-        ak = malloc((size_t)batch * nblk * sizeof(block_q8_K));
+        ak = (block_q8_K*)act_buf_ensure(0, (size_t)batch * nblk * sizeof(block_q8_K));
         if(!ak) return -1;
         mt_act_q8k_pad(X, batch, cols, nblk, (block_q8_K*)ak);
     } else if(blck == 32){
         if((size_t)batch > (size_t)-1 / ((size_t)nblk * sizeof(block_q8_0))) return -1;
-        a0 = malloc((size_t)batch * nblk * sizeof(block_q8_0));
+        a0 = (block_q8_0*)act_buf_ensure(1, (size_t)batch * nblk * sizeof(block_q8_0));
         if(!a0) return -1;
         for(int b=0;b<batch;b++) mt_quantize_row_q8_0(X + (size_t)b*cols, a0 + (size_t)b*nblk, cols);
     }
@@ -3148,7 +3230,9 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
     int nt = g_want_threads;
     if(nt < 1) nt = 1;
     if(rows < nt) nt = rows;
-    { const char *e = getenv("MT_PAR_MIN"); if(e){ int mn = atoi(e); if(rows < mn) nt = 1; } }
+    static int par_min = -1;
+    if(par_min < 0){ const char *e = getenv("MT_PAR_MIN"); par_min = e ? atoi(e) : 0; }
+    if(par_min > 0 && rows < par_min) nt = 1;
 
     if(nt == 1){
         mt_mm_task t;
@@ -3162,7 +3246,7 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
         { const mt_x8ent *xe = mt_x8_get(W, type, rows, nblk);
           if(xe){ t.x8q = xe->q; t.x8s = xe->sc; } }
         mt_mm_worker_range(&t);
-        free(ak); free(a0);
+        act_buf_trim();
         return 0;
     }
 
@@ -3193,7 +3277,7 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
         start += cnt;
     }
     mt_pool_run(tasks, nt);
-    free(ak); free(a0);
+    act_buf_trim();
     return 0;
 }
 
@@ -3258,13 +3342,13 @@ int mt_ref_matmul_multi(const mt_mm_job *jobs, int nj, const float *X, int batch
         int nblk = cols / blck;
         if(blck == 256){
             if(alias_k >= 0){ ak[i] = ak[alias_k]; continue; }
-            ak[i] = malloc((size_t)batch * nblk * sizeof(block_q8_K));
+            ak[i] = (const block_q8_K*)act_buf_ensure(0, (size_t)batch * nblk * sizeof(block_q8_K));
             if(!ak[i]) goto fail;
             for(int b=0;b<batch;b++) mt_quantize_row_q8_K(X + (size_t)b*cols, (block_q8_K*)ak[i] + (size_t)b*nblk, cols);
             alias_k = i;
         } else {
             if(alias_0 >= 0){ a0[i] = a0[alias_0]; continue; }
-            a0[i] = malloc((size_t)batch * nblk * sizeof(block_q8_0));
+            a0[i] = (const block_q8_0*)act_buf_ensure(1, (size_t)batch * nblk * sizeof(block_q8_0));
             if(!a0[i]) goto fail;
             for(int b=0;b<batch;b++) mt_quantize_row_q8_0(X + (size_t)b*cols, (block_q8_0*)a0[i] + (size_t)b*nblk, cols);
             alias_0 = i;
@@ -3281,7 +3365,6 @@ int mt_ref_matmul_multi(const mt_mm_job *jobs, int nj, const float *X, int batch
     mt_mv_task tasks[MT_MAX_WORKERS];
     memset(ctx, 0, sizeof(ctx));
     memset(tasks, 0, sizeof(tasks));
-    int reals[MT_MAX_WORKERS];
     int real_n = 0;
     for(int i = 0; i < nt; i++){
         ctx[i].nj = nj;
@@ -3307,21 +3390,14 @@ int mt_ref_matmul_multi(const mt_mm_job *jobs, int nj, const float *X, int batch
             tasks[real_n].gctx = &ctx[i];
             tasks[real_n].gbegin = i;
             tasks[real_n].gend = i + 1;
-            reals[real_n] = i;
             real_n++;
         }
     }
     if(real_n > 0) mt_pool_run(tasks, real_n);
-    for(int i = 0; i < nj; i++){
-        if(ak[i] && (alias_k < 0 || i == alias_k)) { if(i == alias_k) free((void*)ak[i]); }
-    }
-    for(int i = 0; i < nj; i++){
-        if(a0[i] && (alias_0 < 0 || i == alias_0)) { if(i == alias_0) free((void*)a0[i]); }
-    }
+    act_buf_trim();
     return 0;
 fail:
-    for(int i = 0; i < nj; i++) if(i == alias_k) free((void*)ak[i]);
-    for(int i = 0; i < nj; i++) if(i == alias_0) free((void*)a0[i]);
+    act_buf_trim();
     return -1;
 }
 
@@ -3345,11 +3421,11 @@ int mt_ref_matmul_pair(const void *W1, const void *W2, unsigned type,
     block_q8_K *ak = NULL;
     block_q8_0 *a0 = NULL;
     if(blck == 256 || mt_dx_is(type)){
-        ak = malloc((size_t)batch * nblk * sizeof(block_q8_K));
+        ak = (block_q8_K*)act_buf_ensure(0, (size_t)batch * nblk * sizeof(block_q8_K));
         if(!ak) return -1;
         mt_act_q8k_pad(X, batch, cols, nblk, (block_q8_K*)ak);
     } else if(blck == 32){
-        a0 = malloc((size_t)batch * nblk * sizeof(block_q8_0));
+        a0 = (block_q8_0*)act_buf_ensure(1, (size_t)batch * nblk * sizeof(block_q8_0));
         if(!a0) return -1;
         for(int b=0;b<batch;b++) mt_quantize_row_q8_0(X + (size_t)b*cols, a0 + (size_t)b*nblk, cols);
     }
@@ -3386,7 +3462,7 @@ int mt_ref_matmul_pair(const void *W1, const void *W2, unsigned type,
         start += cnt;
     }
     mt_pool_run(tasks, nt);
-    free(ak); free(a0);
+    act_buf_trim();
     return 0;
 }
 

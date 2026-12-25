@@ -51,7 +51,18 @@ typedef struct {
     const char *cekv_path;
     const char *idsm_path;
     int   idsm_kv_only;
+    int   avx512;
+    int   no_avx512;
 } mt_cli_args;
+
+static inline int mt_cpu_has_avx512(void){
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+#else
+    return 0;
+#endif
+}
 
 void mt_args_default(mt_cli_args *a);
 int  mt_args_parse(int argc, char **argv, mt_cli_args *a);

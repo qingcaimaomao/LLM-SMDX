@@ -28,6 +28,7 @@
 #include "mt_prefix.h"
 #include "mt_cekv.h"
 #include "mt_idsm.h"
+#include "mt_cli_args.h"
 #include "mt_quant.h"
 
 /* 你可以去看看Lake Hodges周边的百年蚂蚁大战，就和我们的一战一样 */
@@ -329,39 +330,39 @@ static int g_active_gen = 0;
 
 static void *be_thread(void *arg){
     (void)arg;
+    int idle_streak = 0;
     for(;;){
         pthread_mutex_lock(&be_mtx);
         while(!be_head) pthread_cond_wait(&be_go, &be_mtx);
-        if(be_n < 6){
+        if(be_n < 6 && idle_streak < 4){
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 2500000;
+            long wait_ns = idle_streak < 2 ? 2500000 : 300000;
+            ts.tv_nsec += wait_ns;
             if(ts.tv_nsec >= 1000000000){ ts.tv_sec++; ts.tv_nsec -= 1000000000; }
             pthread_cond_timedwait(&be_go, &be_mtx, &ts);
         }
         be_job *pf[16], *dc[BE_MAX];
         int npf = 0, ndc = 0, T = 0;
-        be_job **pp = &be_head;
+        be_job **pp = &be_head, *last = NULL;
         while(*pp){
             be_job *jb = *pp;
             if(jb->kind == 1 && npf < 16 && T + jb->n_ids <= 4096){
-                pf[npf++] = jb; T += jb->n_ids; *pp = jb->next;
+                pf[npf++] = jb; T += jb->n_ids; *pp = jb->next; last = jb;
             } else if(jb->kind == 0 && ndc < be_max){
-                dc[ndc++] = jb; *pp = jb->next;
+                dc[ndc++] = jb; *pp = jb->next; last = jb;
             } else if(npf == 0 && ndc == 0){
                 if(jb->kind == 1){ pf[npf++] = jb; T += jb->n_ids; *pp = jb->next; }
                 else { dc[ndc++] = jb; *pp = jb->next; }
+                last = jb;
             } else {
+                last = jb;
                 pp = &jb->next;
             }
         }
-        if(!be_head) be_tail = NULL;
-        else {
-            be_job *t = be_head;
-            while(t->next) t = t->next;
-            be_tail = t;
-        }
+        be_tail = be_head ? last : NULL;
         be_n -= (npf + ndc);
+        if(npf + ndc <= 1) idle_streak++; else idle_streak = 0;
         pthread_mutex_unlock(&be_mtx);
 
         if(npf > 0){
@@ -372,7 +373,7 @@ static void *be_thread(void *arg){
             pthread_mutex_lock(&g_kernel_lock);
             if(npf == 1){
                 float *lg = mt_forward_batch(g_f, &g_cfg, ks[0], ids[0], lens[0], 0);
-                if(lg){ memcpy(be_logits, lg, (size_t)g_cfg.vocab_size * sizeof(float)); free(lg); rc = 0; }
+                if(lg){ memcpy(pf[0]->out, lg, (size_t)g_cfg.vocab_size * sizeof(float)); free(lg); rc = 0; }
                 else rc = -1;
             } else {
                 rc = mt_forward_prefill_multi(g_f, &g_cfg, ks, ids, lens, npf, be_logits);
@@ -380,7 +381,7 @@ static void *be_thread(void *arg){
             pthread_mutex_unlock(&g_kernel_lock);
             pthread_mutex_lock(&be_mtx);
             for(int i = 0; i < npf; i++){
-                if(rc == 0)
+                if(rc == 0 && npf > 1)
                     memcpy(pf[i]->out, be_logits + (size_t)i * g_cfg.vocab_size,
                            (size_t)g_cfg.vocab_size * sizeof(float));
                 pf[i]->rc = rc;
@@ -396,11 +397,14 @@ static void *be_thread(void *arg){
             for(int i = 0; i < ndc; i++){ ks[i] = dc[i]->kvc; toks[i] = dc[i]->token; poss[i] = dc[i]->pos; }
             int rc;
             pthread_mutex_lock(&g_kernel_lock);
-            rc = mt_forward_decode_batch(g_f, &g_cfg, ks, toks, poss, ndc, be_logits);
+            if(ndc == 1)
+                rc = mt_forward_decode_batch(g_f, &g_cfg, ks, toks, poss, 1, dc[0]->out);
+            else
+                rc = mt_forward_decode_batch(g_f, &g_cfg, ks, toks, poss, ndc, be_logits);
             pthread_mutex_unlock(&g_kernel_lock);
             pthread_mutex_lock(&be_mtx);
             for(int i = 0; i < ndc; i++){
-                if(rc == 0)
+                if(rc == 0 && ndc > 1)
                     memcpy(dc[i]->out, be_logits + (size_t)i * g_cfg.vocab_size,
                            (size_t)g_cfg.vocab_size * sizeof(float));
                 dc[i]->rc = rc;
@@ -518,6 +522,9 @@ static void kvc_release(mt_kv_cache *k){
     mt_kv_free(k);
 }
 
+static __thread float *g_req_logits = NULL;
+static __thread int g_req_logits_cap = 0;
+
 static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, int max_tokens,
                            int *prompt_n, int *finish, int sfd, mt_sampler *samp,
                            const char *const *stops, int n_stops, int *client_gone,
@@ -573,23 +580,27 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
     if(common >= n) common = n - 1;
 
     int pos = n;
-    float *lgb = (float*)malloc((size_t)g_cfg.vocab_size * sizeof(float));
-    if(!lgb){ free(iv); return -1; }
+    if(g_req_logits_cap < g_cfg.vocab_size){
+        float *p = (float*)realloc(g_req_logits, (size_t)g_cfg.vocab_size * sizeof(float));
+        if(!p){ free(iv); return -1; }
+        g_req_logits = p; g_req_logits_cap = g_cfg.vocab_size;
+    }
+    float *lgb = g_req_logits;
     if(common > 0){
         if(gen_batch_prefill(kvc, iv + common, n - common, lgb, common) != 0){
-            free(lgb); free(iv); return -1;
+            free(iv); return -1;
         }
     } else {
-        if(gen_batch_prefill(kvc, iv, n, lgb, 0) != 0){ free(lgb); free(iv); return -1; }
+        if(gen_batch_prefill(kvc, iv, n, lgb, 0) != 0){ free(iv); return -1; }
     }
 
     int eos = g_cfg.info.eos_id;
     int *gen = (int*)malloc((size_t)max_tokens * sizeof(int));
-    if(!gen){ free(lgb); free(iv); return -1; }
+    if(!gen){ free(iv); return -1; }
 
     size_t tcap = 4096, tlen = 0, sent = 0;
     char *txt = (char*)malloc(tcap);
-    if(!txt){ free(gen); free(lgb); free(iv); return -1; }
+    if(!txt){ free(gen); free(iv); return -1; }
     txt[0] = 0;
 
     long t0 = now_ms();
@@ -684,7 +695,6 @@ static int gen_from_prompt(mt_json_value *j, int is_chat, char *out, int cap, in
 
     free(txt);
     free(gen);
-    free(lgb);
     free(iv);
     return gn;
 }
@@ -1136,6 +1146,8 @@ int main(int argc, char **argv){
     int port = 10250;
     int threads = 0;
     int kv_type = MT_KV_F16;
+    int avx512 = 0;
+    int no_avx512 = 0;
 
     g_api_key = getenv("MT_HTTP_KEY");
 
@@ -1214,6 +1226,17 @@ int main(int argc, char **argv){
             else if(!strcmp(v, "f16")) kv_type = MT_KV_F16;
             else { fprintf(stderr, "invalid -kv (f16|q8_0|f32)\n"); return 2; }
         }
+        else if(!strcmp(argv[i], "-avx512")){
+            avx512 = 1; no_avx512 = 0;
+            setenv("MT_AVX512", "1", 1);
+            setenv("MT_VNNI", "1", 1);
+        }
+        else if(!strcmp(argv[i], "-no-avx512")){
+            avx512 = 0; no_avx512 = 1;
+            setenv("MT_AVX512", "0", 1);
+            setenv("MT_VNNI", "0", 1);
+            setenv("MT_I8", "0", 1);
+        }
         else if(!strcmp(argv[i], "--version")){ printf("LLM-SMDX %s\n", "11.87"); return 0; }
         else if(!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")){
             printf("\n\033[1;36mllm-smdx-http\033[0m  \033[2m-\033[0m  OpenAI-compatible inference server\n"
@@ -1226,6 +1249,7 @@ int main(int argc, char **argv){
                    "  \033[1;33m-port\033[0m <N>       listen port                        \033[2m[default 10250]\033[0m\n"
                    "  \033[1;33m-ctx\033[0m <N>        context window, tokens             \033[2m[default 2048; max 65536]\033[0m\n"
                    "  \033[1;33m-t\033[0m <N>          CPU threads                        \033[2m[default auto]\033[0m\n"
+                   "  \033[1;33m-no-avx512\033[0m       disable AVX512 / AVX512-VNNI kernels \033[2m[default auto on supported x86]\033[0m\n"
                    "  \033[1;33m-n\033[0m <N>          max new tokens per request         \033[2m[default 512; max 8192]\033[0m\n"
                    "  \033[1;33m-kv\033[0m <type>      KV cache: f16|q8_0|f32              \033[2m[default f16]\033[0m\n"
                    "  \033[1;33m-temp\033[0m <x>       default temperature                  \033[2m[default 0.7]\033[0m\n"
@@ -1245,6 +1269,14 @@ int main(int argc, char **argv){
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
     }
     if(!model){ fprintf(stderr, "usage: %s -m model.gguf [options]\n", argv[0]); return 1; }
+    if(!no_avx512 && mt_cpu_has_avx512() && !getenv("MT_AVX512")){
+        setenv("MT_AVX512", "1", 1);
+        setenv("MT_VNNI", "1", 1);
+        avx512 = 1;
+    }
+    { const char *e = getenv("MT_AVX512");
+      if(!avx512 && !(e && atoi(e)) && mt_cpu_has_avx512())
+          fprintf(stderr, "检测到设备允许AVX512，可使用-avx512来启用 / Device detected AVX512 support. You can use -avx512 to enable it\n"); }
     if(strcmp(host, "127.0.0.1") != 0 && (!g_api_key || !g_api_key[0])){
         fprintf(stderr, "refusing to bind %s without -key (use loopback or set a bearer key)\n", host);
         return 2;
@@ -1380,7 +1412,7 @@ int main(int argc, char **argv){
         close(srv); return 2;
     }
     if(bind(srv, (struct sockaddr*)&sa, sizeof sa) != 0){ perror("bind"); close(srv); return 1; }
-    if(listen(srv, 16) != 0){ perror("listen"); close(srv); return 1; }
+    if(listen(srv, 64) != 0){ perror("listen"); close(srv); return 1; }
 
     fprintf(stderr,
             "[llm-smdx-http] listening on %s:%d  ctx=%d kv=%s max_tokens=%d%s\n"
