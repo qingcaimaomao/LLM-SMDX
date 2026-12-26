@@ -49,6 +49,7 @@ void mt_args_default(mt_cli_args *a){
     a->cekv_path    = NULL;
     a->idsm_path    = NULL;
     a->idsm_kv_only = 0;
+    a->wsp = 0;
 }
 
 void mt_args_help(void){
@@ -72,6 +73,7 @@ void mt_args_help(void){
         "  " MT_O "-pb" MT_R " <N>          prefill batch size                      " MT_D "[default auto]" MT_R "\n"
         "  " MT_O "-no-mmap" MT_R "       load weights into heap, skip page cache\n"
         "  " MT_O "-no-avx512" MT_R "     disable AVX512 / AVX512-VNNI kernels " MT_D "[default auto on supported x86]" MT_R "\n"
+        "  " MT_O "-wsp" MT_R "            one-pass weight-streaming batching (bit-exact)" MT_D "[default off]" MT_R "\n"
         "\n" MT_S "BACKENDS" MT_R "\n"
         "  " MT_O "-gpu" MT_R " <N>         offload N layers to GPU backend         " MT_D "[default 0]" MT_R "\n"
         "  " MT_O "-npu" MT_R " <N>         offload N layers to NPU                 " MT_D "[experimental]" MT_R "\n"
@@ -177,6 +179,11 @@ int mt_args_parse(int argc, char **argv, mt_cli_args *a){
             setenv("MT_AVX512", "0", 1);
             setenv("MT_VNNI", "0", 1);
             setenv("MT_I8", "0", 1);
+            continue;
+        }
+        if(!strcmp(k,"-wsp")){
+            a->wsp=1;
+            setenv("MT_UNIFY_I8", "1", 1);
             continue;
         }
         if(!strcmp(k,"-dev")||!strcmp(k,"-debug")){ a->dev=1; continue; }

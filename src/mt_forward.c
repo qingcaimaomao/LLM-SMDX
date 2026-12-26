@@ -2718,6 +2718,9 @@ static double _dp_ms(void){ struct timespec _t; clock_gettime(CLOCK_MONOTONIC,&_
 
 static int mt_bmm(mt_gguf_file *f, mt_gguf_tensor_info *ti,
                   const float *X, float *Y, int batch, int rows, int cols){
+    static int _unify_i8 = -1;
+    if(_unify_i8 < 0){ const char *e = getenv("MT_UNIFY_I8"); _unify_i8 = e ? atoi(e) : 0; }
+    if(_unify_i8 && ti) return mt_ref_matmul(mt_gguf_tensor_data(f, ti), ti->type, X, Y, batch, rows, cols);
     if(batch >= 4 && ti && mt_w4_wants(ti) && ti->n_dims == 2 &&
        ti->dims[0] == (uint64_t)cols && ti->dims[1] == (uint64_t)rows){
         const uint8_t *b4; size_t g4;

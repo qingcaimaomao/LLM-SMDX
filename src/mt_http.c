@@ -1237,6 +1237,9 @@ int main(int argc, char **argv){
             setenv("MT_VNNI", "0", 1);
             setenv("MT_I8", "0", 1);
         }
+        else if(!strcmp(argv[i], "-wsp")){
+            setenv("MT_UNIFY_I8", "1", 1);
+        }
         else if(!strcmp(argv[i], "--version")){ printf("LLM-SMDX %s\n", "11.87"); return 0; }
         else if(!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")){
             printf("\n\033[1;36mllm-smdx-http\033[0m  \033[2m-\033[0m  OpenAI-compatible inference server\n"
@@ -1250,6 +1253,7 @@ int main(int argc, char **argv){
                    "  \033[1;33m-ctx\033[0m <N>        context window, tokens             \033[2m[default 2048; max 65536]\033[0m\n"
                    "  \033[1;33m-t\033[0m <N>          CPU threads                        \033[2m[default auto]\033[0m\n"
                    "  \033[1;33m-no-avx512\033[0m       disable AVX512 / AVX512-VNNI kernels \033[2m[default auto on supported x86]\033[0m\n"
+                   "  \033[1;33m-wsp\033[0m             one-pass weight-streaming batching (bit-exact) \033[2m[default off]\033[0m\n"
                    "  \033[1;33m-n\033[0m <N>          max new tokens per request         \033[2m[default 512; max 8192]\033[0m\n"
                    "  \033[1;33m-kv\033[0m <type>      KV cache: f16|q8_0|f32              \033[2m[default f16]\033[0m\n"
                    "  \033[1;33m-temp\033[0m <x>       default temperature                  \033[2m[default 0.7]\033[0m\n"

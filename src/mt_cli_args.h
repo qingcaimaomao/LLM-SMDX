@@ -53,6 +53,7 @@ typedef struct {
     int   idsm_kv_only;
     int   avx512;
     int   no_avx512;
+    int   wsp;
 } mt_cli_args;
 
 static inline int mt_cpu_has_avx512(void){

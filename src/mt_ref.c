@@ -16,6 +16,8 @@
 #include <time.h>
 #include <string.h>
 
+/* 114514 */
+
 double g_t_mv = 0.0, g_t_at = 0.0;
 static int *g_cand_idx = NULL;
 static int  g_cand_n = 0;
@@ -2331,7 +2333,7 @@ static int mt_ref_matmul_i8(const void *W, unsigned type, const float *X, float 
     (void)W; (void)type; (void)X; (void)Y; (void)batch; (void)rows; (void)cols;
     return -1;
 #else
-    if(batch < 2 || (cols & 63) || rows < 4) return -1;
+    if(batch < 1 || (cols & 63) || rows < 4) return -1;
     mt_i8ent *e = mt_i8_get(W, type, rows, cols);
     if(!e) return -1;
     uint8_t *q = act_buf_ensure(0, (size_t)batch * (size_t)cols);
@@ -2447,9 +2449,6 @@ typedef struct {
     const float   *x8s;
 } mt_mm_task;
 
-/* Prefill: dequantize one weight row into `rbuf` and reuse it for every token
-   in the batch.  The per-token q8 path above re-unpacks the same row once per
-   token, which makes batched prefill only ~1.3x faster than decoding. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -2465,7 +2464,6 @@ static void mt_mm_worker_dequant(mt_mm_task *t){
     const int cols = t->cols;
     float *rb = (float*)malloc((size_t)cols * sizeof(float));
     if(!rb){
-        /* Rare: block-wise fallback with a small stack buffer. */
         if(t->blck <= 0 || t->blck > 256) return;
         float tmp[256];
         for(int r = t->r_start; r < t->r_end; r++){
@@ -3167,6 +3165,10 @@ static int mt_ref_matmul_impl(const void *W, unsigned type,
                    int batch, int rows, int cols){
     if(batch <= 0 || rows <= 0 || cols <= 0) return -1;
     if(!W || !X || !Y) return -1;
+
+    static int _unify_i8 = -1;
+    if(_unify_i8 < 0){ const char *e = getenv("MT_UNIFY_I8"); _unify_i8 = e ? atoi(e) : 0; }
+    if(_unify_i8 && batch == 1 && mt_ref_matmul_i8(W, type, X, Y, 1, rows, cols) == 0) return 0;
 
     if(batch == 1){
         if(mt_ref_matvec_quant(W, type, X, Y, rows, cols) == 0) return 0;
